@@ -1,0 +1,14 @@
+[package]
+name = "gnosis-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+percent-encoding.workspace = true
+pulldown-cmark.workspace = true
+serde.workspace = true
+serde_yaml_ng.workspace = true
+unicode-normalization.workspace = true

@@ -1,0 +1,27 @@
+[package]
+name = "gnosis-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Manage portable context packs with Git"
+
+[[bin]]
+name = "gnosis"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+gnosis-workspace.workspace = true
+gnosis-core.workspace = true
+gnosis-ingest = { workspace = true, optional = true }
+serde_json = "1"
+tempfile.workspace = true
+
+[dev-dependencies]
+toml = "0.9"
+
+[features]
+default = ["ingest"]
+ingest = ["dep:gnosis-ingest"]

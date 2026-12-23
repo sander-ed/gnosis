@@ -1,0 +1,14 @@
+[package]
+name = "gnosis-ingest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Offline, replayable elicitation for one OKF concept"
+
+[dependencies]
+anyhow.workspace = true
+blake3 = "1"
+gnosis-core.workspace = true
+serde.workspace = true
+serde_json = "1"
