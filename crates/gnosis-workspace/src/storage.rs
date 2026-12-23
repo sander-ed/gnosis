@@ -269,6 +269,48 @@ fn rollback(undo: Vec<Undo>, created: bool, packs: &Path) -> Result<()> {
     result
 }
 
+/// Staging failed before anything live moved, so remove exactly what this
+/// transaction staged. Anything else fails the cleanup and keeps the stage.
+fn abandon(stage: &Path, journal: Option<File>, changes: &[Change]) -> Result<()> {
+    let gone = |result: std::io::Result<()>| match result {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    let new = stage.join("new");
+    for change in changes.iter().filter(|c| c.before != c.after) {
+        let Some(files) = &change.after else {
+            continue;
+        };
+        let dir = new.join(&change.name);
+        let mut dirs = BTreeSet::new();
+        // Some files were never written. Removing a directory checks that
+        // nothing else remains, so these removals may fail.
+        for name in files.keys() {
+            let _ = fs::remove_file(dir.join(name));
+            dirs.extend(
+                Path::new(name)
+                    .ancestors()
+                    .skip(1)
+                    .filter(|p| !p.as_os_str().is_empty()),
+            );
+        }
+        for sub in dirs.into_iter().rev() {
+            let _ = fs::remove_dir(dir.join(sub));
+        }
+        gone(fs::remove_dir(dir))?;
+    }
+    gone(fs::remove_file(stage.join("new-gnosis.toml")))?;
+    gone(fs::remove_dir(new))?;
+    gone(fs::remove_dir(stage.join("old")))?;
+    // Without the lock, the journal is not ours to delete.
+    if journal.is_some() {
+        fs::remove_file(stage.join(recovery::JOURNAL))?;
+    }
+    drop(journal);
+    fs::remove_dir(stage)?;
+    Ok(())
+}
+
 pub(crate) fn apply(
     root: &Path,
     manifest_before: Option<&[u8]>,
@@ -331,8 +373,9 @@ pub(crate) fn apply(
     let old = stage.join("old");
     let new = stage.join("new");
     let next_manifest = stage.join("new-gnosis.toml");
-    let lock = (|| -> Result<File> {
-        let mut lock = Plan::begin(root)?;
+    let mut journal = None;
+    let staged = (|| -> Result<()> {
+        let lock = journal.insert(Plan::begin(root)?);
         fs::create_dir(&new)?;
         fs::create_dir(&old)?;
         if manifest_changed {
@@ -343,15 +386,19 @@ pub(crate) fn apply(
                 stage_pack(&new.join(&change.name), files)?;
             }
         }
-        plan.record(root, &mut lock)?;
-        Ok(lock)
-    })()
-    .with_context(|| {
-        format!(
-            "staging failed before any swaps; incomplete data retained at {}",
-            stage.display()
-        )
-    })?;
+        plan.record(root, lock)
+    })();
+    if let Err(error) = staged {
+        return Err(match abandon(&stage, journal, &changes) {
+            Ok(()) => error,
+            Err(cleanup) => error.context(format!(
+                "staging failed before any swaps; cleanup failed ({cleanup:#}); \
+                 incomplete data retained at {}",
+                stage.display()
+            )),
+        });
+    }
+    let lock = journal.expect("staging holds the lock");
 
     let mut undo = Vec::new();
     let mut created = false;
@@ -473,6 +520,30 @@ mod tests {
         assert!(apply(root, Some(b"changed"), b"v2", vec![]).is_err());
         assert_eq!(fs::read(stage.join("backup"))?, b"keep");
         assert_eq!(fs::read(root.join(MANIFEST))?, b"changed");
+        Ok(())
+    }
+
+    #[test]
+    fn staging_errors_remove_the_stage_and_keep_the_workspace_usable() -> Result<()> {
+        let root = tempfile::tempdir_in(".")?;
+        let root = root.path();
+        let change = |files| Change {
+            name: "risk".into(),
+            before: None,
+            after: Some(files),
+        };
+        let mut files = Files::from([
+            ("assets/deep/data".into(), vec![1]),
+            ("index.md".into(), b"index".to_vec()),
+        ]);
+        // A valid pack path, but longer than file systems allow.
+        files.insert("x".repeat(300), vec![]);
+        let error = apply(root, None, b"v1", vec![change(files)]).unwrap_err();
+        assert!(!format!("{error:#}").contains("retained"), "{error:#}");
+        assert!(fs::read_dir(root)?.next().is_none());
+        let files = Files::from([("index.md".into(), b"index".to_vec())]);
+        apply(root, None, b"v1", vec![change(files.clone())])?;
+        assert_eq!(read_pack(&root.join("gnosis/risk"))?, files);
         Ok(())
     }
 

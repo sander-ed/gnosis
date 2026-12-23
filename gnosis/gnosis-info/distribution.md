@@ -3,7 +3,7 @@ type: Reference
 title: Distribution
 status: stable
 sources:
-  - resource: https://github.com/sander-ed/gnosis/blob/v0.4.1/crates/gnosis-workspace/src/dependencies.rs
+  - resource: https://github.com/sander-ed/gnosis/blob/main/crates/gnosis-workspace/src/dependencies.rs
 ---
 # Distribution
 

@@ -9,17 +9,19 @@ mod storage;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use gnosis_core::{PackInfo, Severity, inspect_index, render_index};
 use gnosis_git::{Snapshot, Store};
 
-pub use analysis::{Coverage, DraftCheck, Finding, analyze, apply_draft, check_draft};
+pub use analysis::{
+    Coverage, DEFAULT_LIMIT, DraftCheck, Finding, Selection, analyze, apply_draft, check_draft,
+};
 pub use author::{Page, add_concept, show};
 pub use lint::{lint, lint_packs};
 pub use manifest::Source;
-use manifest::{Manifest, validate_name};
+use manifest::{Manifest, valid_name, validate_name};
 pub use storage::recover;
 use storage::{Change, apply, read_pack};
 
@@ -31,6 +33,9 @@ pub struct Pack {
     pub info: PackInfo,
     pub source: Option<Source>,
     pub revision: Option<String>,
+    /// Why the pack is unusable. Its `info` is then empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 fn directories(root: &Path) -> Result<BTreeSet<String>> {
@@ -73,7 +78,27 @@ fn check_destination(root: &Path, installed: &BTreeSet<String>, name: &str) -> R
     Ok(())
 }
 
+/// The workspace whose `gnosis/` contains `root`, which would read a nested
+/// workspace as pack data.
+fn enclosing(root: &Path) -> Option<PathBuf> {
+    let root = root.canonicalize().ok()?;
+    root.ancestors().find_map(|dir| {
+        let parent = dir.parent()?;
+        let pack = root.strip_prefix(dir).ok()?.components().next();
+        (dir.file_name()? == "gnosis"
+            && (parent.join("gnosis.toml").is_file()
+                || pack.is_some_and(|pack| dir.join(pack).join("index.md").is_file())))
+        .then(|| parent.to_owned())
+    })
+}
+
 pub fn create(root: &Path, name: &str, owner: &str, description: &str) -> Result<()> {
+    if let Some(outer) = enclosing(root) {
+        bail!(
+            "this directory is inside the workspace {}; run `gnosis create` there instead",
+            outer.display()
+        );
+    }
     let (manifest, before) = Manifest::read(root)?;
     check_destination(root, &directories(root)?, name)?;
     ensure!(
@@ -117,29 +142,43 @@ fn selected_packs(
     Ok(installed)
 }
 
+/// Unusable packs are listed with their error, since lint explains them and
+/// the other packs must stay usable.
 pub fn list(root: &Path) -> Result<Vec<Pack>> {
     let (manifest, _) = Manifest::read(root)?;
-    selected_packs(root, &manifest, &[])?
+    Ok(selected_packs(root, &manifest, &[])?
         .into_iter()
         .map(|name| {
-            let index = root.join("gnosis").join(&name).join("index.md");
-            let meta = index
-                .symlink_metadata()
-                .with_context(|| format!("missing index for {name}"))?;
-            ensure!(
-                meta.is_file() && meta.len() <= 16 * 1024 * 1024,
-                "invalid index for {name}"
-            );
-            let info = inspect_index(&lint::read_markdown(&index)?)
-                .with_context(|| format!("invalid index for {name}"))?;
-            Ok(Pack {
+            let (info, error) = match pack_info(&root.join("gnosis").join(&name)) {
+                Ok(info) => (info, None),
+                Err(error) => {
+                    let empty = PackInfo {
+                        owner: String::new(),
+                        title: String::new(),
+                        description: String::new(),
+                    };
+                    (empty, Some(format!("{error:#}")))
+                }
+            };
+            Pack {
                 source: manifest.origin(&name).cloned(),
                 revision: manifest.packs.get(&name).map(|p| p.revision.clone()),
                 name,
                 info,
-            })
+                error,
+            }
         })
-        .collect()
+        .collect())
+}
+
+fn pack_info(dir: &Path) -> Result<PackInfo> {
+    let index = dir.join("index.md");
+    let meta = index.symlink_metadata().context("missing index.md")?;
+    ensure!(
+        meta.is_file() && meta.len() <= 16 * 1024 * 1024,
+        "index.md must be a regular file up to 16 MiB"
+    );
+    inspect_index(&lint::read_markdown(&index)?)
 }
 
 #[derive(Default)]
@@ -222,6 +261,12 @@ pub fn add(
             .into_string()
             .map_err(|_| anyhow::anyhow!("non-UTF-8 repository path"))?
     } else {
+        // Without a host separator or user this can only be a path.
+        ensure!(
+            !repository.starts_with('.') && repository.contains([':', '@']),
+            "local repository directory does not exist: {}",
+            local.display()
+        );
         repository.to_owned()
     };
     let mut store = Sources::default();
@@ -233,9 +278,25 @@ pub fn add(
     let indexes = repo.indexes()?;
     ensure!(!indexes.is_empty(), "no packs in this repository");
     let selected = if requested.is_empty() {
+        // One broken pack in someone else's repository must not hide the
+        // rest; it is offered with its error and can't be chosen.
         let mut offers = Vec::new();
+        let invalid = |name: &String, error: anyhow::Error| Pack {
+            name: name.clone(),
+            info: PackInfo {
+                owner: String::new(),
+                title: String::new(),
+                description: String::new(),
+            },
+            source: None,
+            revision: None,
+            error: Some(format!("{error:#}")),
+        };
         for (name, local) in &indexes {
-            validate_name(name)?;
+            if let Err(error) = validate_name(name) {
+                offers.push(invalid(name, error));
+                continue;
+            }
             let owner = match origin(&mut store, name, source.clone()) {
                 Err(error) if error.is::<gnosis_git::AccessDenied>() => continue,
                 result => result?,
@@ -244,15 +305,18 @@ pub fn add(
             let info = if owner == source {
                 inspect_index(local)
             } else {
-                inspect_index(&repo.index(name)?)
+                repo.index(name).and_then(|index| inspect_index(&index))
+            };
+            match info {
+                Ok(info) => offers.push(Pack {
+                    source: Some(owner),
+                    revision: Some(repo.revision.clone()),
+                    name: name.clone(),
+                    info,
+                    error: None,
+                }),
+                Err(error) => offers.push(invalid(name, error)),
             }
-            .with_context(|| format!("invalid index for {name}"))?;
-            offers.push(Pack {
-                source: Some(owner),
-                revision: Some(repo.revision.clone()),
-                name: name.clone(),
-                info,
-            });
         }
         select(&offers)?
     } else {
@@ -274,7 +338,14 @@ pub fn add(
         .into_iter()
         .map(|name| (name, source.clone()))
         .collect();
-    let changes = dependencies::plan(root, &mut store, &mut manifest, roots, false)?;
+    let changes = dependencies::plan(
+        root,
+        &mut store,
+        &mut manifest,
+        roots,
+        BTreeMap::new(),
+        false,
+    )?;
     let added = changes.iter().map(|change| change.name.clone()).collect();
     apply(
         root,
@@ -302,7 +373,12 @@ fn synchronize(root: &Path, preview: bool) -> Result<Vec<String>> {
         .filter(|(_, pin)| !pin.indirect)
         .map(|(name, pin)| (name.clone(), manifest.sources[&pin.source].clone()))
         .collect();
-    let changes = dependencies::plan(root, &mut store, &mut manifest, roots, true)?;
+    // Dependencies that local packs link to stay, even without an import using them.
+    let kept = dependencies::linked_from_local(root, &manifest)?
+        .into_keys()
+        .filter_map(|name| Some((name.clone(), manifest.origin(&name)?.clone())))
+        .collect();
+    let changes = dependencies::plan(root, &mut store, &mut manifest, roots, kept, true)?;
     let updated = changes.iter().map(|change| change.name.clone()).collect();
     if !preview && !changes.is_empty() {
         apply(
@@ -315,13 +391,80 @@ fn synchronize(root: &Path, preview: bool) -> Result<Vec<String>> {
     Ok(updated)
 }
 
-pub fn remove(root: &Path, name: &str) -> Result<()> {
+/// Returns the dependencies removed along with `name`.
+pub fn remove(root: &Path, name: &str) -> Result<Vec<String>> {
     let (mut manifest, before) = Manifest::read(root)?;
     let changes = dependencies::removals(root, &mut manifest, name)?;
+    let removed = changes
+        .iter()
+        .map(|change| change.name.clone())
+        .filter(|pack| pack != name)
+        .collect();
     apply(
         root,
         before.as_deref(),
         &manifest.render(before.as_deref())?,
         changes,
-    )
+    )?;
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.test"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn the_picker_marks_invalid_packs_in_the_source() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let src = source.path();
+        git(src, &["init", "-q", "-b", "main"]);
+        for (name, index) in [
+            ("good", "---\ntitle: good\nx-gnosis-owner: T\n---\n# good\n"),
+            ("noowner", "---\ntitle: x\n---\n# x\n"),
+            ("Bad_Name", "---\nx-gnosis-owner: T\n---\n# b\n"),
+        ] {
+            fs::create_dir_all(src.join("gnosis").join(name))?;
+            fs::write(src.join("gnosis").join(name).join("index.md"), index)?;
+        }
+        git(src, &["add", "-A"]);
+        git(src, &["commit", "-qm", "packs"]);
+        let project = tempfile::tempdir()?;
+        let mut offered = vec![];
+        let added = add(
+            project.path(),
+            src.to_str().unwrap(),
+            None,
+            vec![],
+            |offers| {
+                offered = offers
+                    .iter()
+                    .map(|p| (p.name.clone(), p.error.is_some()))
+                    .collect();
+                Ok(vec![])
+            },
+        )?;
+        assert!(added.is_empty());
+        // Invalid packs are offered with their error so the picker can say why.
+        assert_eq!(
+            offered,
+            [
+                ("Bad_Name".into(), true),
+                ("good".into(), false),
+                ("noowner".into(), true)
+            ]
+        );
+        Ok(())
+    }
 }

@@ -254,6 +254,12 @@ impl Snapshot {
         self.file(&path, entry)
     }
 
+    /// Whether the branch tip still publishes this pack.
+    pub fn has_pack(&self, name: &str) -> bool {
+        self.entries
+            .contains_key(&format!("gnosis/{name}/index.md"))
+    }
+
     pub fn pack(&self, name: &str) -> Result<BTreeMap<String, Vec<u8>>> {
         validate_component(name)?;
         let prefix = format!("gnosis/{name}/");

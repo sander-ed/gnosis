@@ -230,10 +230,22 @@ fn demo_exports_the_same_evidence_without_terminal_or_setup_noise() {
     assert_eq!(full, alias);
     let compact: Value = serde_json::from_str(&export("llm")).unwrap();
     assert_eq!(compact["snapshot"], full["snapshot"]);
+    assert_eq!(full["schema_version"], 2);
     let f = &full["findings"][0];
     let other = &compact["findings"][0];
-    assert_eq!(f["triggers"], other["triggers"]);
     assert_eq!(f["triggers"][0]["kind"], "boundary");
+    assert_eq!(f["triggers"][0]["candidate"]["seconds"], 90 * 86400);
+    assert_eq!(
+        other["triggers"],
+        serde_json::json!([{"kind": "boundary", "candidate": ">= 90 days", "other": "> 90 days"}])
+    );
+    assert_eq!(
+        other["candidate"]["excerpt"],
+        "Retail loans default after [at least 90 days]."
+    );
+    assert_eq!(other["other"]["path"], "gnosis/risk/rules/default.md");
+    assert_eq!(other["other"]["line"], 8);
+    assert_eq!(compact["coverage"]["relations"]["possible_conflict"], 1);
     assert_eq!(f["reasons"], serde_json::json!(["bm25"]));
     assert!(
         f["explanation"]
@@ -277,7 +289,7 @@ fn long_unicode_passages_highlight_late_cues_in_text_not_markdown_bytes() {
     assert!(colored.contains("\x1b[1;36m[at least 90 days]") && !colored.contains("\x1b[31m"));
     let md = check("md");
     assert!(!md.contains('\x1b') && md.contains("``` draft.md:"));
-    let data: Value = serde_json::from_str(&check("llm")).unwrap();
+    let data: Value = serde_json::from_str(&check("json")).unwrap();
     let f = &data["findings"][0];
     let span = &f["triggers"][0]["candidate"]["text_bytes"];
     let range = span["start"].as_u64().unwrap() as usize..span["end"].as_u64().unwrap() as usize;
@@ -285,6 +297,13 @@ fn long_unicode_passages_highlight_late_cues_in_text_not_markdown_bytes() {
         &f["candidate"]["text"].as_str().unwrap()[range],
         "at least 90 days"
     );
+    // The compact report keeps context around the late cue, not the whole text.
+    let data: Value = serde_json::from_str(&check("llm")).unwrap();
+    let excerpt = data["findings"][0]["candidate"]["excerpt"]
+        .as_str()
+        .unwrap();
+    assert!(excerpt.starts_with("... ") && excerpt.ends_with("[at least 90 days]."));
+    assert!(excerpt.chars().count() < 260);
 }
 
 #[test]
@@ -324,14 +343,39 @@ fn exported_reports_preserve_diagnostics_limits_and_incomplete_checks() {
         "---\ntype: Rule\nowner: Risk\n---\nKeep account records for 60 days.",
     )
     .unwrap();
-    let check = |format| run(root, &["check", "--candidate", "draft.md", "-o", format], 0);
-    let cold = check("llm");
-    assert_eq!(cold, check("llm"));
-    let limited: Value = serde_json::from_str(&cold).unwrap();
+    let check = |format, limit| {
+        run(
+            root,
+            &[
+                "check",
+                "--candidate",
+                "draft.md",
+                "-o",
+                format,
+                "--limit",
+                limit,
+            ],
+            0,
+        )
+    };
+    let cold = check("llm", "50");
+    assert_eq!(cold, check("llm", "50"));
+    let bounded: Value = serde_json::from_str(&cold).unwrap();
+    // A capped candidate search is advisory; every finding is still shown.
+    assert_eq!(bounded["outcome"], "review");
+    assert_eq!(bounded["coverage"]["complete"], true);
+    let total = bounded["coverage"]["findings"].as_u64().unwrap();
+    assert_eq!(bounded["coverage"]["shown"], total);
+    let limited: Value = serde_json::from_str(&check("llm", "5")).unwrap();
     assert_eq!(limited["coverage"]["truncated"], true);
     assert_eq!(limited["coverage"]["complete"], false);
+    assert_eq!(limited["coverage"]["findings"], total);
+    assert_eq!(limited["findings"].as_array().unwrap().len(), 5);
     assert_eq!(limited["outcome"], "limited");
-    assert!(check("md").contains("Search limited"));
+    assert!(check("md", "5").contains(&format!("Showing the 5 most important of {total}")));
+    let full: Value = serde_json::from_str(&check("json", "0")).unwrap();
+    assert_eq!(full["findings"].as_array().unwrap().len() as u64, total);
+    assert!(full["coverage"]["bounded"].as_u64().unwrap() >= 1);
 }
 
 #[test]

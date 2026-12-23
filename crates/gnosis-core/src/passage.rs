@@ -12,6 +12,10 @@ pub struct Passage {
     pub path: String,
     pub heading: String,
     pub bytes: Range<usize>,
+    /// One-based line of `bytes.start` in the original file.
+    pub line: usize,
+    /// A table body row: cells joined by " | ", the first cell is its key.
+    pub row: bool,
     pub text: String,
     pub kind: String,
     pub subject: Option<String>,
@@ -42,6 +46,8 @@ pub fn extract(path: &str, bytes: &[u8]) -> Result<Vec<Passage>, Diagnostic> {
         kind,
         heading: field("title").unwrap_or_default(),
         bytes: 0..0,
+        line: 0,
+        row: false,
         text: String::new(),
         subject: field("x-gnosis-subject"),
         property: field("x-gnosis-property"),
@@ -56,6 +62,8 @@ pub fn extract(path: &str, bytes: &[u8]) -> Result<Vec<Passage>, Diagnostic> {
     let mut text = String::new();
     let mut list_depth = 0;
     let mut start = 0;
+    // Passages arrive in file order, so count lines incrementally.
+    let (mut line, mut counted) = (1, 0);
     let parser = Parser::new_ext(doc.body, Options::ENABLE_TABLES);
     for (event, range) in parser.into_offset_iter() {
         match event {
@@ -103,8 +111,18 @@ pub fn extract(path: &str, bytes: &[u8]) -> Result<Vec<Passage>, Diagnostic> {
                 if end == TagEnd::TableRow {
                     p.heading.push_str(" / ");
                     p.heading.push_str(&table_header);
+                    p.row = true;
                 }
                 p.bytes = doc.offset + start..doc.offset + range.end;
+                if p.bytes.start < counted {
+                    (line, counted) = (1, 0);
+                }
+                line += bytes[counted..p.bytes.start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count();
+                counted = p.bytes.start;
+                p.line = line;
                 p.text = content.to_owned();
                 passages.push(p);
             }
@@ -128,9 +146,11 @@ mod tests {
         assert_eq!(units[0].heading, "Lån / Frist");
         assert_eq!(units[0].text, "Se vilkår for 90 dager.");
         assert!(input[units[0].bytes.clone()].starts_with("Se [vilkår]"));
+        assert_eq!((units[0].line, units[0].row), (7, false));
         assert!(units[1].heading.contains("Produkt | Dager"));
         assert_eq!(units[1].scope.as_deref(), Some("NO"));
         assert_eq!(units[1].text, "Bil | 60");
+        assert_eq!((units[1].line, units[1].row), (11, true));
     }
 
     #[test]

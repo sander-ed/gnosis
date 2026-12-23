@@ -36,20 +36,40 @@ pub struct Args {
     /// Answer this stage's questions in the terminal; stop at the next handoff.
     #[arg(short, long, group = "action", conflicts_with = "json")]
     interactive: bool,
+    // `requires` is waived for args that conflict with a present arg, and
+    // `pack` conflicts with `resume`. Conflicting with `pack` keeps it enforced.
     /// Submit the edited reply template, or another JSON reply file.
-    #[arg(long, requires = "resume", group = "action", value_name = "FILE")]
+    #[arg(
+        long,
+        requires = "resume",
+        conflicts_with = "pack",
+        group = "action",
+        value_name = "FILE"
+    )]
     reply: Option<Option<PathBuf>>,
     /// Ask an expert another question without consuming a repair attempt.
-    #[arg(long, requires = "resume", group = "action", value_name = "QUESTION")]
+    #[arg(
+        long,
+        requires = "resume",
+        conflicts_with = "pack",
+        group = "action",
+        value_name = "QUESTION"
+    )]
     ask: Option<String>,
     /// Owner only: apply the reviewed draft locally using its decision token.
-    #[arg(long, requires = "resume", group = "action", value_name = "TOKEN")]
+    #[arg(
+        long,
+        requires = "resume",
+        conflicts_with = "pack",
+        group = "action",
+        value_name = "TOKEN"
+    )]
     accept: Option<String>,
     /// Reject the proposal permanently, without publishing.
-    #[arg(long, requires = "resume", group = "action")]
+    #[arg(long, requires = "resume", conflicts_with = "pack", group = "action")]
     reject: bool,
     /// End this interview without publishing.
-    #[arg(long, requires = "resume", group = "action")]
+    #[arg(long, requires = "resume", conflicts_with = "pack", group = "action")]
     cancel: bool,
     /// Emit the current structured handoff (may include private evidence).
     #[arg(long)]
@@ -151,6 +171,11 @@ fn start(root: &Path, pack: String, paths: Vec<PathBuf>) -> Result<Session> {
         .find(|p| p.name == pack)
         .context("unknown pack; run `gnosis list` or `gnosis create` first")?;
     ensure!(
+        target.error.is_none(),
+        "invalid pack {pack}: {}; run `gnosis lint`",
+        target.error.as_deref().unwrap_or_default()
+    );
+    ensure!(
         target.source.is_none(),
         "cannot ingest into an import; use its owning project"
     );
@@ -207,9 +232,10 @@ fn current(root: &Path, dir: &Path, s: &Session) -> Result<Option<DraftCheck>> {
         );
     }
     ensure!(
-        workspace::list(root)?
-            .iter()
-            .any(|p| p.name == s.pack && p.source.is_none() && p.info.owner == s.owner),
+        workspace::list(root)?.iter().any(|p| p.name == s.pack
+            && p.error.is_none()
+            && p.source.is_none()
+            && p.info.owner == s.owner),
         "pack or owner changed"
     );
     if let Some(draft) = &s.draft {
@@ -472,10 +498,10 @@ fn persist(
     }
     if let Some(result) = report {
         if result.coverage.queries == 0 {
-            ui.diagnostics(&result.diagnostics);
+            ui.diagnostics(&result.diagnostics, &[]);
             println!("Content check skipped. Fix validation errors first.");
         } else {
-            ui.analysis(result);
+            ui.analysis(result, &[]);
         }
     }
     if let Some(r) = &s.review {

@@ -4,7 +4,7 @@ use super::*;
 use bincode::Options;
 use serde::{Deserialize, Serialize};
 
-const JOURNAL: &str = "transaction-v1";
+pub(super) const JOURNAL: &str = "transaction-v1";
 pub(super) type Digest = [u8; 32];
 
 pub(super) fn pack_digest(files: &Files) -> Digest {

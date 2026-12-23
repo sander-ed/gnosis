@@ -115,6 +115,13 @@ struct Lint {
 }
 
 #[derive(clap::Args)]
+#[command(
+    after_help = "By default, locally authored packs are checked against every installed pack.\n\
+    Findings are ranked: possible conflicts, observations against rules, duplicates, then overlap,\n\
+    each by similarity. Exit 0: checked, findings are advice. 1: invalid documents. 2: not checked.\n\n\
+    Examples:\n  gnosis check -o llm\n  gnosis check --pack billing --against archive\n  \
+    gnosis check --candidate draft.md --replaces billing/rules/retention.md"
+)]
 struct Check {
     /// Compare a draft .md file or bundle against installed packs instead.
     #[arg(long, value_name = "PATH")]
@@ -122,9 +129,15 @@ struct Check {
     /// Exclude a draft's previous version, not equal text in other documents.
     #[arg(long, requires = "candidate", value_name = "PACK/PATH.md")]
     replaces: Option<String>,
-    /// Limit comparisons to named packs (repeatable).
+    /// Check these packs (repeatable). With --candidate, same as --against.
     #[arg(long, value_name = "NAME")]
     pack: Vec<String>,
+    /// Compare only with these packs (repeatable). Default: all installed packs.
+    #[arg(long, value_name = "NAME")]
+    against: Vec<String>,
+    /// Show at most N findings, most important first; 0 shows all.
+    #[arg(long, value_name = "N", default_value_t = workspace::DEFAULT_LIMIT)]
+    limit: usize,
     #[command(flatten)]
     report: ReportOptions,
 }
@@ -132,6 +145,10 @@ struct Check {
 fn lint(root: &Path, mut args: Lint, ui: Ui) -> Result<ExitCode> {
     args.pack.sort();
     args.pack.dedup();
+    let base = args
+        .path
+        .as_ref()
+        .map_or(root.to_owned(), |path| root.join(path));
     let (documents, diagnostics) = if args.pack.is_empty() {
         workspace::lint(root, args.path)?
     } else {
@@ -146,15 +163,18 @@ fn lint(root: &Path, mut args: Lint, ui: Ui) -> Result<ExitCode> {
         },
         ..Default::default()
     };
-    render_report(report, args.report.format(), ui, false)
+    render_report(report, args.report.format(), ui, false, &base)
 }
 
+/// `base` is the directory that diagnostic paths are relative to.
 fn render_report(
     report: workspace::DraftCheck,
     format: Format,
     ui: Ui,
     analysis: bool,
+    base: &Path,
 ) -> Result<ExitCode> {
+    let lines = report::lines(base, &report.diagnostics);
     let count = report.coverage.documents;
     let (outcome, code) = if report
         .diagnostics
@@ -174,17 +194,17 @@ fn render_report(
     if matches!(format, Format::Json | Format::Llm) {
         let complete =
             count != 0 && (!analysis || report.coverage.queries != 0) && !report.truncated;
-        report::machine(format, &report, analysis, outcome, complete);
+        report::machine(format, &report, analysis, outcome, complete, &lines);
     } else if format == Format::Md {
-        report::md(&report, analysis, outcome);
+        report::md(&report, analysis, outcome, &lines);
     } else {
         if analysis {
-            ui.analysis(&report);
+            ui.analysis(&report, &lines);
         } else {
             if !report.coverage.packs.is_empty() {
                 println!("Packs: {}", report.coverage.packs.join(", "));
             }
-            ui.diagnostics(&report.diagnostics);
+            ui.diagnostics(&report.diagnostics, &lines);
         }
         let warnings = report
             .diagnostics
@@ -211,11 +231,12 @@ fn render_report(
 }
 
 fn document(path: &str) -> String {
-    if path.ends_with(".md") {
-        path.to_owned()
-    } else {
-        format!("{path}.md")
-    }
+    // Packs store a lowercase suffix; accept `.MD` as typed.
+    let stem = match path.get(path.len().saturating_sub(3)..) {
+        Some(suffix) if suffix.eq_ignore_ascii_case(".md") => &path[..path.len() - 3],
+        _ => path,
+    };
+    format!("{stem}.md")
 }
 
 fn demo(ui: Ui, format: Format) -> Result<()> {
@@ -284,6 +305,8 @@ fn demo(ui: Ui, format: Format) -> Result<()> {
 
 fn run(cli: Cli, ui: Ui) -> Result<ExitCode> {
     let root = cli.directory.as_path();
+    // A mistyped -C must not look like an empty workspace.
+    ensure!(root.is_dir(), "no such directory: {}", root.display());
     let Some(command) = cli.command else {
         ui.list(&workspace::list(root)?, true);
         return Ok(ExitCode::SUCCESS);
@@ -349,14 +372,25 @@ fn run(cli: Cli, ui: Ui) -> Result<ExitCode> {
             }
         }
         Command::Lint(args) => return lint(root, args, ui),
-        Command::Check(args) => {
+        Command::Check(mut args) => {
+            if args.candidate.is_some() {
+                args.against.append(&mut args.pack);
+            }
+            for names in [&mut args.pack, &mut args.against] {
+                names.sort();
+                names.dedup();
+            }
             let report = workspace::analyze(
                 root,
-                args.candidate.as_deref(),
-                &args.pack,
-                args.replaces.as_deref(),
+                &workspace::Selection {
+                    candidate: args.candidate.as_deref(),
+                    packs: &args.pack,
+                    against: &args.against,
+                    replaces: args.replaces.as_deref(),
+                    limit: args.limit,
+                },
             )?;
-            return render_report(report, args.report.format(), ui, true);
+            return render_report(report, args.report.format(), ui, true, root);
         }
         #[cfg(feature = "ingest")]
         Command::Ingest(args) => return ingest::run(root, args, ui.0),
@@ -399,8 +433,12 @@ fn run(cli: Cli, ui: Ui) -> Result<ExitCode> {
             }
         }
         Command::Remove { name } => {
-            workspace::remove(root, &name)?;
-            ui.done(&format!("Removed {name}"));
+            let dependencies = workspace::remove(root, &name)?;
+            ui.done(&match dependencies.as_slice() {
+                [] => format!("Removed {name}"),
+                [one] => format!("Removed {name} and its dependency {one}"),
+                more => format!("Removed {name} and its dependencies {}", more.join(", ")),
+            });
         }
         Command::Recover => {
             if workspace::recover(root)? {
@@ -435,7 +473,7 @@ fn main() -> ExitCode {
             println!("# Gnosis {}: incomplete\n\n{}", operation.unwrap_or("lint"), report::markdown(&format!("{error:#}")));
         } else if let Some(operation) = operation {
             println!("{}", json!({
-                "operation":operation, "schema_version":1, "outcome":"incomplete",
+                "operation":operation, "schema_version":report::schema_version(operation), "outcome":"incomplete",
                 "coverage":{"documents":0,"complete":false}, "diagnostics":[], "error":format!("{error:#}")
             }));
         } else {

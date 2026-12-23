@@ -20,7 +20,9 @@ pub const CANDIDATE_LIMIT: usize = 32;
 #[derive(Debug)]
 pub struct Search<'a> {
     pub hits: Vec<Hit<'a>>,
-    /// Some postings, matching groups, or additional locations were omitted.
+    /// Some candidates were not examined: postings were sampled, or more
+    /// groups matched than the limit. Using only the rarest query terms and
+    /// listing a few extra locations are by design and don't count.
     pub truncated: bool,
     pub postings_visited: usize,
 }
@@ -28,6 +30,9 @@ pub struct Search<'a> {
 #[derive(Debug)]
 pub struct Hit<'a> {
     pub passage: &'a Passage,
+    /// The hit's group of identical passages, so that a pair found from both
+    /// sides can be reported once.
+    pub group: GroupId,
     pub score: f64,
     pub reasons: Vec<&'static str>,
     /// Eligible locations, including `passage` but excluding the draft itself.
@@ -35,7 +40,26 @@ pub struct Hit<'a> {
     pub locations: Vec<&'a Passage>,
 }
 
+/// Identifies a group within one index while it is not modified.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GroupId(usize);
+
+impl GroupId {
+    fn of(group: &Group) -> Self {
+        Self(std::ptr::from_ref(group) as usize)
+    }
+}
+
+// Addresses differ between runs; keep them out of debug output and tests.
+impl std::fmt::Debug for GroupId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GroupId")
+    }
+}
+
 type Pair = (String, String);
+/// Selects passages by location, for example by pack.
+pub type Filter<'f> = dyn Fn(&Passage) -> bool + Sync + 'f;
 type Span = (usize, usize);
 type Postings = BTreeSet<Posting>;
 
@@ -262,26 +286,67 @@ impl Index {
     /// Stream the same queries as `passages()` followed by `query()`, reusing
     /// the normalized text and term frequencies already in the index.
     pub fn audit(&self, limit: usize) -> impl Iterator<Item = (&Passage, Search<'_>)> {
-        self.groups.iter().filter_map(move |(key, group)| {
-            let draft = group.members.values().next()?.as_ref();
-            let result = self.rank(
-                draft,
-                key,
-                &group.fields,
-                limit,
-                MAX_TERMS,
-                POSTINGS_PER_LANE,
-            );
-            Some((draft, result))
+        self.audit_in(limit, &|_| true, None, (0, 1))
+            .map(|(_, _, draft, result)| (draft, result))
+    }
+
+    /// Distinct body and context groups, the number of audit queries at most.
+    pub fn len(&self) -> usize {
+        self.groups.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    /// Like `audit`, but query only groups with a member accepted by `checked`
+    /// (that member is the query) and only return passages accepted by `allow`.
+    /// `shard = (i, n)` takes every nth group from the ith, so that threads can
+    /// share an audit; each result carries its group's position for merging
+    /// and its group identity, as in `Hit::group`.
+    pub fn audit_in<'s>(
+        &'s self,
+        limit: usize,
+        checked: &'s Filter<'s>,
+        allow: Option<&'s Filter<'s>>,
+        (part, parts): (usize, usize),
+    ) -> impl Iterator<Item = (usize, GroupId, &'s Passage, Search<'s>)> {
+        let groups = self
+            .groups
+            .iter()
+            .enumerate()
+            .skip(part)
+            .step_by(parts.max(1));
+        groups.filter_map(move |(position, (key, group))| {
+            let draft = group
+                .members
+                .values()
+                .map(Box::as_ref)
+                .find(|p| checked(p))?;
+            let result = self.rank(draft, key, &group.fields, Budget::new(limit), allow);
+            Some((position, GroupId::of(group), draft, result))
         })
     }
 
     /// Search at most `limit` distinct groups. Same text at a different
     /// location is evidence, even within the same document.
     pub fn query(&self, draft: &Passage, limit: usize) -> Search<'_> {
-        self.retrieve(draft, limit, MAX_TERMS, POSTINGS_PER_LANE)
+        self.query_in(draft, limit, None)
     }
 
+    /// Like `query`, returning only passages accepted by `allow`.
+    pub fn query_in(
+        &self,
+        draft: &Passage,
+        limit: usize,
+        allow: Option<&Filter<'_>>,
+    ) -> Search<'_> {
+        let draft_key = Key::new(draft);
+        let query = Fields::new(&draft_key);
+        self.rank(draft, &draft_key, &query, Budget::new(limit), allow)
+    }
+
+    #[cfg(test)]
     fn retrieve(
         &self,
         draft: &Passage,
@@ -291,7 +356,12 @@ impl Index {
     ) -> Search<'_> {
         let draft_key = Key::new(draft);
         let query = Fields::new(&draft_key);
-        self.rank(draft, &draft_key, &query, limit, max_terms, per_lane)
+        let budget = Budget {
+            limit,
+            max_terms,
+            per_lane,
+        };
+        self.rank(draft, &draft_key, &query, budget, None)
     }
 
     fn rank(
@@ -299,9 +369,12 @@ impl Index {
         draft: &Passage,
         draft_key: &Key,
         query: &Fields,
-        limit: usize,
-        max_terms: usize,
-        per_lane: usize,
+        Budget {
+            limit,
+            max_terms,
+            per_lane,
+        }: Budget,
+        allow: Option<&Filter<'_>>,
     ) -> Search<'_> {
         let mut terms: Vec<_> = query
             .terms
@@ -312,8 +385,8 @@ impl Index {
             })
             .collect();
         terms.sort_unstable_by_key(|(word, _, rows)| (rows.len(), *word));
-        let mut truncated = terms.len() > max_terms;
         terms.truncate(max_terms);
+        let mut truncated = false;
 
         let mut keys = BTreeSet::new();
         if let Some((key, _)) = self.groups.get_key_value(draft_key) {
@@ -360,7 +433,9 @@ impl Index {
                 (*term, idf * (*weight).min(2) as f64)
             })
             .collect();
-        let eligible = |p: &&Passage| p.path != draft.path || p.bytes != draft.bytes;
+        let eligible = |p: &&Passage| {
+            (p.path != draft.path || p.bytes != draft.bytes) && allow.is_none_or(|allow| allow(p))
+        };
         let excluded = self.files.get(&draft.path).and_then(|spans| {
             let range = (draft.bytes.start, draft.bytes.end);
             let slot = spans.binary_search_by_key(&range, |s| s.0).ok()?;
@@ -395,7 +470,15 @@ impl Index {
                 same_scope: draft_key.scope.is_some() && key.scope == draft_key.scope,
                 exact,
                 typed,
-                copies: group.members.len() - usize::from(Some(key) == excluded),
+                copies: match allow {
+                    None => group.members.len() - usize::from(Some(key) == excluded),
+                    Some(_) => group
+                        .members
+                        .values()
+                        .map(Box::as_ref)
+                        .filter(eligible)
+                        .count(),
+                },
                 // An unrelated extra identifier should not consume the
                 // changed-value slot when the draft quantity is still present.
                 changed: !fields.amounts.is_empty()
@@ -438,9 +521,9 @@ impl Index {
                     .skip(1)
                     .take(EXTRA_LOCATIONS)
                     .collect();
-                truncated |= c.copies > EXTRA_LOCATIONS + 1;
                 Hit {
                     passage: c.passage,
+                    group: GroupId::of(c.group),
                     score: c.score,
                     reasons,
                     copies: c.copies,
@@ -452,6 +535,24 @@ impl Index {
             hits,
             truncated,
             postings_visited,
+        }
+    }
+}
+
+/// How many groups to return, query terms to use and postings to visit.
+#[derive(Clone, Copy)]
+struct Budget {
+    limit: usize,
+    max_terms: usize,
+    per_lane: usize,
+}
+
+impl Budget {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            max_terms: MAX_TERMS,
+            per_lane: POSTINGS_PER_LANE,
         }
     }
 }

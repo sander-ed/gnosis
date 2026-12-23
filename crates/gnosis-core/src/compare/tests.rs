@@ -5,6 +5,8 @@ fn rule(text: &str) -> Passage {
         path: "terms.md".into(),
         heading: "Eligibility".into(),
         bytes: 0..text.len(),
+        line: 1,
+        row: false,
         text: text.into(),
         kind: "Rule".into(),
         subject: None,
@@ -42,8 +44,10 @@ fn different_types_keep_conflict_evidence_in_both_directions() {
         for (left, right) in [(&a, &b), (&b, &a)] {
             let result = compare(left, right).unwrap();
             assert_eq!(result.relation, "possible_conflict");
-            assert!(result.triggers.iter().any(|t| t.kind == "type"));
+            // A type is context for the reader, not evidence of a difference.
+            assert!(result.triggers.iter().all(|t| t.kind != "type"));
             assert!(result.triggers.iter().any(|t| t.kind == "duration"));
+            assert!(result.explanation.contains("different types"));
         }
     }
 }
@@ -63,13 +67,14 @@ fn reordered_deadlines_survive_unrelated_sentences() {
         assert_eq!(c.relation, "possible_conflict");
         let t = c.triggers.iter().find(|t| t.kind == "duration").unwrap();
         let span = t.candidate.as_ref().unwrap().text_bytes.clone().unwrap();
-        assert!(matches!(&x.text[span], "30 dager" | "14 dager"));
+        assert!(matches!(&x.text[span], "30 dager" | "innen 14 dager"));
     }
+    // A value only pairs with one about the same thing.
     for text in [
-        b.text.replace("melde", "sende"),
-        b.text.replace("mottatt", "bestilt"),
+        "Saken arkiveres etter 14 dager.",
+        "Bekreft saken skriftlig innen 14 dager.",
     ] {
-        let other = rule(&text);
+        let other = rule(text);
         assert!(compare(&a, &other).is_none_or(|c| c.relation != "possible_conflict"));
     }
 }
@@ -212,6 +217,7 @@ fn different_measurements_need_a_shared_subject_scope_and_time() {
     a.property = Some("timeout".into());
     a.scope = Some("retail".into());
     let mut b = a.clone();
+    b.path = "audit.md".into();
     b.text = "Observed session timeout: 60 minutes.".into();
     assert_eq!(compare(&a, &b).unwrap().relation, "overlap");
     a.effective = Some("2026-01-01".into());
@@ -324,16 +330,284 @@ fn numbers_dates_and_shared_boilerplate_are_not_conflict_evidence() {
         "2.5 days",
         ".5 days",
         "2–5 days",
-        "30 days then archived for 10 days",
         "18446744073709551615 days",
     ] {
         let other = rule(&format!("Payment records are kept for {y}."));
         assert_eq!(compare(&x, &other).unwrap().relation, "overlap");
     }
+    // Further values pair by the words around them.
+    let other = rule("Payment records are kept for 30 days then archived for 10 days.");
+    let c = compare(&x, &other).unwrap();
+    assert_eq!(c.relation, "possible_conflict");
+    assert_eq!(c.triggers[0].other.as_ref().unwrap().value, "30 days");
     let a = rule("Observe monthly data from 2026-02-12.");
     let b = rule("Observe monthly data from 2026-02-13.");
     assert_eq!(compare(&a, &b).unwrap().relation, "overlap");
     let a = rule("Check mail or phone records from 2025.");
     let b = rule("Check mail or phone records from 2026.");
     assert_eq!(compare(&a, &b).unwrap().relation, "overlap");
+}
+
+fn kind(c: &Option<Comparison>) -> Option<&'static str> {
+    c.as_ref().map(|c| c.relation)
+}
+
+#[test]
+fn calendar_units_money_and_percentages_compare_by_measure() {
+    for (x, y, cue) in [
+        (
+            "Probation lasts 3 months.",
+            "Probation lasts 6 months.",
+            "duration",
+        ),
+        ("Prøvetiden er 6 mnd.", "Prøvetiden er 26 uker.", "duration"),
+        (
+            "Gratis retur for ordrer over 800 kr.",
+            "Gratis retur for ordrer på minst 800 kr.",
+            "boundary",
+        ),
+        (
+            "A receipt is needed above 25 EUR.",
+            "A receipt is needed for 25 EUR or more.",
+            "boundary",
+        ),
+        (
+            "Varsel sendes når fraværet passerer 7 prosent.",
+            "Varsel sendes når fraværet passerer 8 %.",
+            "quantity",
+        ),
+        (
+            "Grensen for inkasso er 10 000 kr.",
+            "Grensen for inkasso er 12 000 kr.",
+            "quantity",
+        ),
+        (
+            "Reports are due by 31 March each year.",
+            "Reports are due by 30 April each year.",
+            "date",
+        ),
+        (
+            "Escalate after 5 working days.",
+            "Escalate after 10 working days.",
+            "quantity",
+        ),
+        (
+            "The 30-day rule applies to returns.",
+            "The 31-day rule applies to returns.",
+            "duration",
+        ),
+    ] {
+        let c = compare(&rule(x), &rule(y)).unwrap();
+        assert_eq!(c.relation, "possible_conflict", "{x} / {y}");
+        assert_eq!(c.triggers[0].kind, cue, "{x} / {y}");
+    }
+    let year = compare(
+        &rule("Keep the log for 1 år."),
+        &rule("Keep the log for 12 mnd."),
+    )
+    .unwrap();
+    assert_eq!(year.relation, "overlap");
+    let c = compare(
+        &rule("Probation lasts 3 months."),
+        &rule("Probation lasts 6 months."),
+    )
+    .unwrap();
+    assert_eq!(c.triggers[0].candidate.as_ref().unwrap().months, Some(3));
+}
+
+#[test]
+fn values_pair_by_the_words_around_them_not_by_position() {
+    let a = rule(
+        "Primary caregivers get 16 weeks of paid leave. Secondary caregivers get 4 weeks of paid leave.",
+    );
+    let b = rule("Secondary caregivers get 2 weeks of paid leave.");
+    let c = compare(&a, &b).unwrap();
+    assert_eq!(c.relation, "possible_conflict");
+    assert_eq!(c.triggers[0].candidate.as_ref().unwrap().value, "4 weeks");
+    // One template applied to different subjects or cases competes with nothing.
+    for (x, y) in [
+        (
+            "Primary caregivers get 16 weeks of paid leave.",
+            "Secondary caregivers get 4 weeks of paid leave.",
+        ),
+        (
+            "Elev E har 18 timer udokumentert fravær i norsk.",
+            "Elev F har 23 timer udokumentert fravær i norsk.",
+        ),
+        (
+            "From 2025 the deposit is held for 30 days.",
+            "From 2026 the deposit is held for 60 days.",
+        ),
+        (
+            "Elever under 18 år trenger samtykke.",
+            "Elever med fravær over 3 skoledager trenger samtykke.",
+        ),
+    ] {
+        assert_ne!(
+            kind(&compare(&rule(x), &rule(y))),
+            Some("possible_conflict"),
+            "{x} / {y}"
+        );
+    }
+    let mut x = rule("Customer A kept the item for 19 days before returning it.");
+    let mut y = rule("Customer A kept the item for 59 days before returning it.");
+    x.kind = "Example".into();
+    y.kind = "Example".into();
+    assert_ne!(kind(&compare(&x, &y)), Some("possible_conflict"));
+}
+
+#[test]
+fn names_and_headings_that_contain_a_number_are_not_claims() {
+    for (x, y) in [
+        (
+            "En 12-månedersutløser gir karens fra koblingsdatoen.",
+            "Prøveperioden etter en 3-månedersutløser starter dagen etter.",
+        ),
+        (
+            "Se kundereisene i 12 måneders karens og prøveperiode.",
+            "Se kundereisene i 3 måneders karens.",
+        ),
+    ] {
+        assert_ne!(
+            kind(&compare(&rule(x), &rule(y))),
+            Some("possible_conflict"),
+            "{x} / {y}"
+        );
+    }
+    let mut x = rule("Forventet sluttdato er koblingsdato pluss 3 måneder.");
+    let mut y = rule("Forventet sluttdato er koblingsdato pluss 12 måneder.");
+    x.heading = "Karens 3 måneder".into();
+    y.heading = "Karens 12 måneder".into();
+    assert_ne!(kind(&compare(&x, &y)), Some("possible_conflict"));
+    // A number in only one heading is the claim, so a draft still conflicts.
+    let mut titled = rule("Keep invoices for at least 90 days.");
+    titled.heading = "90-day invoice retention".into();
+    let draft = rule("Keep invoices for 60 days.");
+    for (a, b) in [(&draft, &titled), (&titled, &draft)] {
+        assert_eq!(kind(&compare(a, b)), Some("possible_conflict"));
+    }
+}
+
+#[test]
+fn table_rows_compare_only_with_the_same_key() {
+    let row = |text: &str| {
+        let mut p = rule(text);
+        p.row = true;
+        p.heading = "Frister / Produkt | Frist".into();
+        p
+    };
+    assert!(compare(&row("Bil | 60 dager"), &row("Båt | 90 dager")).is_none());
+    let c = compare(&row("Bil | 60 dager"), &row("Bil | 90 dager")).unwrap();
+    assert_eq!(c.relation, "possible_conflict");
+    // RACI letters and yes/no cells are not shared wording.
+    assert!(
+        compare(
+            &rule("Utbetaling | R | A | C"),
+            &rule("Kontroll | R | A | C")
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn or_and_unless_count_only_when_they_add_a_condition() {
+    for (x, y) in [
+        (
+            "12 mnd | FBE | 3 mnd | hendelse i karens",
+            "Klasse D | 12 mnd, FBE, 3 mnd eller hendelse i karens",
+        ),
+        (
+            "Avsluttede kunder deltar ikke i gjenkjenning av nye kundeforhold.",
+            "I BANK kan en kunde være avsluttet eller aktiv. Avsluttede kunder deltar ikke i gjenkjenning av nye kundeforhold.",
+        ),
+        (
+            "Karensen løper på første motordag.",
+            "Karensen løper på eller etter første motordag.",
+        ),
+        (
+            "Default starts on day 91.",
+            "Default starts on day 91 or later.",
+        ),
+    ] {
+        assert_ne!(
+            kind(&compare(&rule(x), &rule(y))),
+            Some("possible_conflict"),
+            "{x} / {y}"
+        );
+    }
+    let c = compare(
+        &rule("Gjelder BM og PM."),
+        &rule("Gjelder BM, PM eller SMB."),
+    )
+    .unwrap();
+    assert_eq!(c.relation, "possible_conflict");
+    assert_eq!(c.triggers[0].kind, "alternative");
+    assert_eq!(c.triggers[0].other.as_ref().unwrap().value, "eller");
+}
+
+#[test]
+fn extreme_numbers_are_identifiers_not_values() {
+    let x = rule("The fee is at least 18446744073709551615 kr per claim.");
+    let y = rule("The fee is more than 18446744073709551615 kr per claim.");
+    assert_eq!(kind(&compare(&x, &y)), Some("overlap"));
+    let x = rule("The fee is at least 900000000000000 kr per claim.");
+    let y = rule("The fee is more than 900000000000000 kr per claim.");
+    assert_eq!(compare(&x, &y).unwrap().triggers[0].kind, "boundary");
+}
+
+#[test]
+fn a_copied_paragraph_is_a_duplicate_under_any_heading() {
+    let text = "Use the time zone of the office that books the trip. Convert all receipts to that zone before you submit them.";
+    let mut a = rule(text);
+    let mut b = rule(text);
+    a.heading = "Booking / Time zones".into();
+    b.heading = "Claims / Time zones".into();
+    b.kind = "Procedure".into();
+    let c = compare(&a, &b).unwrap();
+    assert_eq!(c.relation, "duplicate");
+    assert_eq!(c.triggers[0].candidate.as_ref().unwrap().value, "body");
+    // Similarity describes whole passages, so a short match isn't a perfect score.
+    let long = rule(
+        "Escalate a SEV1 page after 15 minutes. Record the incident in the log. Notify the owner of the service within 1 hour.",
+    );
+    let short = rule("Record the incident in the log.");
+    let c = compare(&long, &short).unwrap();
+    assert!(c.similarity < 0.5, "{}", c.similarity);
+    assert_eq!(c.similarity, compare(&short, &long).unwrap().similarity);
+}
+
+#[test]
+fn observations_show_the_values_that_differ_from_a_rule() {
+    let mut seen = rule(
+        "Requests that stay unapproved for 10 working days are escalated to the next manager.",
+    );
+    seen.kind = "Observation".into();
+    let policy =
+        rule("Unapproved requests are escalated to the next manager within 5 working days.");
+    let c = compare(&seen, &policy).unwrap();
+    assert_eq!(c.relation, "observation_vs_rule");
+    let cue = c.triggers.iter().find(|t| t.kind == "outside").unwrap();
+    assert_eq!(cue.candidate.as_ref().unwrap().value, "10 working days");
+}
+
+#[test]
+fn listed_numbers_are_not_thousands_and_dates_must_exist() {
+    let x = rule("Reminders go out after 7, 30, 180 days.");
+    let y = rule("Reminders go out after 7, 30, 120 days.");
+    let c = compare(&x, &y).unwrap();
+    assert_eq!(c.relation, "possible_conflict");
+    let cue = c.triggers.iter().find(|t| t.kind == "duration").unwrap();
+    assert_eq!(cue.candidate.as_ref().unwrap().value, "180 days");
+    let big = compare(
+        &rule("The cap is 10 000 kr."),
+        &rule("The cap is 12 000 kr."),
+    )
+    .unwrap();
+    assert_eq!(
+        big.triggers[0].candidate.as_ref().unwrap().value,
+        "10000 NOK"
+    );
+    let a = rule("Reports are due by 31 februar.");
+    let b = rule("Reports are due by 28 februar.");
+    assert_ne!(kind(&compare(&a, &b)), Some("possible_conflict"));
 }

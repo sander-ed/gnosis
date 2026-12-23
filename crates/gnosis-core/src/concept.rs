@@ -2,24 +2,65 @@ use anyhow::{Result, ensure};
 use percent_encoding::{CONTROLS, utf8_percent_encode};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
-use serde_yaml_ng::{Mapping, Value};
 
 use crate::{Diagnostic, parse, paths};
 
 pub fn template(kind: &str, title: &str, body: &str) -> Result<String> {
-    let mut fields = Mapping::new();
+    let mut yaml = String::new();
     for (key, value) in [("type", kind), ("title", title), ("status", "draft")] {
         ensure!(
             !value.trim().is_empty() && !value.contains(char::is_control),
-            "{key} must be a nonempty line"
+            "{key} must be nonempty text on one line, without tabs or other control characters"
         );
-        fields.insert(Value::from(key), Value::from(value));
+        yaml += &format!("{key}: {}\n", scalar(value));
     }
-    let yaml = serde_yaml_ng::to_string(&fields)?;
     Ok(format!(
-        "---\n{yaml}---\n# {title}\n\n{}\n",
+        "---\n{yaml}---\n# {}\n\n{}\n",
+        heading(title),
         body.trim_end()
     ))
+}
+
+/// Packs are read without Gnosis too, so stay a string for YAML 1.1 readers.
+fn scalar(value: &str) -> String {
+    let plain = value.starts_with(char::is_alphabetic)
+        && !value.ends_with(' ')
+        && value
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -_./".contains(c))
+        && !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "y" | "n" | "yes" | "no" | "on" | "off" | "true" | "false" | "null"
+        );
+    if plain {
+        return value.into();
+    }
+    let mut quoted = String::from('"');
+    for c in value.chars() {
+        match c {
+            '\\' | '"' => quoted.extend(['\\', c]),
+            // YAML 1.1 breaks lines at U+2028/9; the rest are a BOM and noncharacters.
+            '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}' => {
+                quoted += &format!("\\u{:04X}", c as u32);
+            }
+            _ => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// A title is text, so it must not become a link, emphasis or HTML. A lone or
+/// final `#` would otherwise read as a closing sequence.
+fn heading(title: &str) -> String {
+    let mut escaped = String::new();
+    for (i, c) in title.char_indices() {
+        if "\\[]*_`<>".contains(c) || (c == '#' && (i == 0 || i + 1 == title.len())) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 pub fn index_entry(path: &str, document: &[u8]) -> Result<String, Diagnostic> {
@@ -175,5 +216,54 @@ mod tests {
         assert_eq!(edges[0].to, "rules/new.md");
         assert_eq!(edges[1].to, "data.csv");
         assert_eq!(edges[2].relation, "superseded_by");
+    }
+
+    #[test]
+    fn templates_keep_titles_as_text_and_quote_ambiguous_yaml() {
+        let title = r"He said [x](y) *b* _c_ `d` <e> \ #";
+        let doc = template("Rule", title, "Body.").unwrap();
+        assert!(doc.contains("\n# He said \\[x\\](y) \\*b\\* \\_c\\_ \\`d\\` \\<e\\> \\\\ \\#\n"));
+        assert!(
+            references("a.md", doc.as_bytes(), false, |_| true)
+                .unwrap()
+                .is_empty()
+        );
+        for plain in ["Retention policy", "Risk Rule", "v1.2 rules/a_b"] {
+            let doc = template("Rule", plain, "").unwrap();
+            assert!(doc.contains(&format!("\ntitle: {plain}\n")), "{doc}");
+        }
+        assert!(
+            template("Rule", "Default", "")
+                .unwrap()
+                .starts_with("---\ntype: Rule\ntitle: Default\nstatus: draft\n---\n# Default\n")
+        );
+        for odd in [
+            "yes",
+            "No",
+            "OFF",
+            "y",
+            "null",
+            "~",
+            "2026-01-01",
+            "-x",
+            "+1",
+            ".5",
+            "a: b",
+            "a #b",
+            "x\"y\\z",
+            "#",
+            "[x]",
+            "*",
+            "line\u{2028}break",
+            "end ",
+        ] {
+            let doc = template(odd, odd, "").unwrap();
+            assert!(doc.contains("\ntitle: \""), "{doc}");
+            let parsed = parse("a.md", doc.as_bytes()).unwrap();
+            assert_eq!(parsed.fields["title"].as_str(), Some(odd));
+            assert_eq!(parsed.fields["type"].as_str(), Some(odd));
+        }
+        let error = template("Rule", "a\tb", "").unwrap_err().to_string();
+        assert!(error.contains("one line, without tabs"), "{error}");
     }
 }

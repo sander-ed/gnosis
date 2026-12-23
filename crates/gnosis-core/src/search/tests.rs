@@ -5,6 +5,8 @@ fn passage(path: &str, text: &str) -> Passage {
         path: path.into(),
         heading: String::new(),
         bytes: 0..text.len(),
+        line: 1,
+        row: false,
         text: text.into(),
         kind: "Rule".into(),
         subject: None,
@@ -77,7 +79,8 @@ fn audit_skips_only_its_own_span_and_bounds_large_clusters() {
     assert_eq!(audit.hits[0].passage.bytes.start, 20);
     assert_eq!(audit.hits[0].locations.len(), EXTRA_LOCATIONS);
     assert_eq!(audit.postings_visited, 2);
-    assert!(audit.truncated);
+    // Every copy was counted; only the list of extra locations is short.
+    assert!(!audit.truncated);
     assert!(index.query(&first, 0).hits.is_empty());
     put(&mut index, first.clone());
     assert!(index.query(&first, 5).hits.is_empty());

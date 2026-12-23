@@ -3,7 +3,7 @@ type: Reference
 title: Guided intake
 status: stable
 sources:
-  - resource: https://github.com/sander-ed/gnosis/blob/v0.4.1/crates/gnosis-cli/src/ingest.rs
+  - resource: https://github.com/sander-ed/gnosis/blob/main/crates/gnosis-cli/src/ingest.rs
 ---
 # Guided intake
 

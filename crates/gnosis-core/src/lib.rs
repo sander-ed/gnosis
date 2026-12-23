@@ -93,6 +93,9 @@ fn parse<'a>(path: &str, bytes: &'a [u8]) -> Result<Document<'a>, Diagnostic> {
         let end = e.error_len().map_or(bytes.len(), |len| start + len);
         error("okf.utf8", start..end, e.to_string())
     })?;
+    // Editors on Windows often save a byte order mark before the frontmatter.
+    let bom = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    let text = &text[bom..];
     let mut lines = text.split_inclusive('\n');
     let fence = |line: &str| matches!(line, "---\n" | "---\r\n" | "---");
     let first = lines.next().unwrap_or_default();
@@ -100,7 +103,7 @@ fn parse<'a>(path: &str, bytes: &'a [u8]) -> Result<Document<'a>, Diagnostic> {
         return Ok(Document {
             fields: Value::Null,
             body: text,
-            offset: 0,
+            offset: bom,
         });
     }
     let start = first.len();
@@ -112,25 +115,34 @@ fn parse<'a>(path: &str, bytes: &'a [u8]) -> Result<Document<'a>, Diagnostic> {
         }
         let offset = end + line.len();
         let fields: Value = serde_yaml_ng::from_str(&text[start..end])
-            .map_err(|e| error("okf.yaml", start..end, e.to_string()))?;
+            .map_err(|e| error("okf.yaml", bom + start..bom + end, e.to_string()))?;
         if !fields.is_mapping() {
             return Err(error(
                 "okf.mapping",
-                0..offset,
+                0..bom + offset,
                 "Frontmatter must be a YAML mapping.".into(),
             ));
         }
         return Ok(Document {
             fields,
             body: &text[offset..],
-            offset,
+            offset: bom + offset,
         });
     }
     Err(error(
         "okf.yaml",
-        0..text.len(),
+        0..bom + text.len(),
         "Unterminated YAML frontmatter.".into(),
     ))
+}
+
+// Bundles skip hidden entries, so a link to one never resolves.
+fn missing_message(subject: &str, target: &str) -> String {
+    if target.split('/').any(|part| part.starts_with('.')) {
+        format!("{subject} points to hidden entry {target:?}, which bundles leave out.")
+    } else {
+        format!("{subject} points to missing bundle entry {target:?}.")
+    }
 }
 
 /// Supply all Markdown files, including the root index, in diagnostic order.
@@ -194,13 +206,27 @@ pub fn lint<'a>(
                 );
                 continue;
             }
+            if let Some(status) = doc.fields.get("status")
+                && !status.is_null()
+                && !matches!(status.as_str(), Some("draft" | "stable" | "deprecated"))
+            {
+                report(
+                    Severity::Warning,
+                    "okf.status",
+                    header.clone(),
+                    format!(
+                        "Unknown status {}; readers treat it as not current. Use draft, stable or deprecated.",
+                        serde_yaml_ng::to_string(status).unwrap_or_default().trim()
+                    ),
+                );
+            }
             for (key, uri) in paths::fields(&doc.fields) {
                 if let Some(target) = paths::missing(path, uri, fallback, &contains) {
                     report(
                         Severity::Warning,
                         "okf.unresolved-path",
                         header.clone(),
-                        format!("{key} points to missing bundle entry {target:?}."),
+                        missing_message(key, &target),
                     );
                 }
             }
@@ -214,7 +240,7 @@ pub fn lint<'a>(
                     Severity::Warning,
                     "okf.unresolved-link",
                     doc.offset + span.start..doc.offset + span.end,
-                    format!("Link points to missing bundle entry {target:?}."),
+                    missing_message("Link", &target),
                 );
             }
         }
@@ -265,6 +291,40 @@ mod tests {
         assert_eq!(issues[0].severity, Severity::Warning);
         assert!(issues[1..].iter().all(|d| d.severity == Severity::Error));
         assert_eq!(issues[2].bytes, 3..4);
+    }
+
+    #[test]
+    fn only_okf_lifecycle_statuses_count_as_known() {
+        let check = |status: &str| {
+            let text = format!("---\ntype: Rule\n{status}\n---\nText.");
+            lint(None, [("a.md", text.as_bytes())].into_iter(), |_| true)
+                .into_iter()
+                .map(|d| d.code)
+                .collect::<Vec<_>>()
+        };
+        for ok in [
+            "status: draft",
+            "status: stable",
+            "status: deprecated",
+            "status:",
+            "",
+        ] {
+            assert!(check(ok).is_empty(), "{ok}");
+        }
+        assert_eq!(check("status: Stable"), ["okf.status"]);
+        assert_eq!(check("status: [final]"), ["okf.status"]);
+    }
+
+    #[test]
+    fn a_byte_order_mark_keeps_frontmatter_and_original_offsets() {
+        let text = "\u{feff}---\ntype: Rule\nx-gnosis-owner: Team\n---\n[gone](x.md)";
+        let issues = lint(None, [("a.md", text.as_bytes())].into_iter(), |_| false);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(&text[issues[0].bytes.clone()], "[gone](x.md)");
+        assert_eq!(inspect_index(text.as_bytes()).unwrap().owner, "Team");
+        let note = "---\ntype: Note\n---\n[h](.notes/x.md)";
+        let hidden = lint(None, [("a.md", note.as_bytes())].into_iter(), |_| false);
+        assert!(hidden[0].message.contains("hidden"));
     }
 
     #[test]

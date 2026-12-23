@@ -60,7 +60,11 @@ and highlights the difference:
 possible conflict  scope: ?  effective: ?
   boundary: A >= 90 days  |  B > 90 days
   A  Keep invoices for [at least 90 days].
+     gnosis/billing/rules/retention.md:8  Retention
   B  Keep invoices for [more than 90 days].
+     gnosis/billing/rules/archive.md:8  Archive
+
+1 finding: 1 possible conflict
 ```
 
 At exactly 90 days, only the first minimum is met. The `?` markers mean
@@ -77,24 +81,29 @@ gnosis check --candidate draft.md
 The copy shows up as a `duplicate`. Change `90` to `60` in `draft.md` and
 run the last command again. Gnosis compares the new wording without adding
 the draft to the pack. Append `--output json` for scripts or `--output llm`
-for a compact report.
+for a compact report an assistant can work through.
 
 Once the owner confirms the rule, [share the pack through Git](docs/usage.md#install-and-update-packs).
 
 ### How overlap detection works
 
-By default, `gnosis check` compares all installed packs and all
-concept types, including custom types. A `Rule` can conflict with a
-`Reference`. An `Observation` compared with a `Rule` is reported separately:
-what a system does isn't necessarily what it should do.
+By default, `gnosis check` checks every locally authored pack against all
+installed packs, imports included, across all concept types. A `Rule` can
+conflict with a `Reference`. An `Observation` compared with a `Rule` is
+reported separately: what a system does isn't necessarily what it should do.
+Findings are ranked, possible conflicts first; `--limit` sets how many are
+shown and `--pack`/`--against` narrow the comparison.
 
 The Rust core parses Markdown with `pulldown-cmark` and YAML frontmatter
 with `serde_yaml_ng`. It compares passages, not whole files. A local index
 finds exact copies, ranks shared terms with BM25 (headings count twice),
 and looks up matching subject and property labels. For each retrieved pair,
 Gnosis checks both the full passages and individual sentences, so surrounding
-instructions need not hide a changed deadline. It reports one finding per
-pair, preferring a possible conflict over a wording overlap.
+instructions need not hide a changed deadline. Within a sentence it pairs
+values by the words around them: durations, calendar months and years,
+amounts, percentages and dates, with bounds such as "more than" or "minst".
+It reports one finding per pair, preferring a possible conflict over a
+wording overlap.
 
 No embeddings, LLM or network service are involved. Search is bounded and
 can miss matches, especially when several conditions change at once.

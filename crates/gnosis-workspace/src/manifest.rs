@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use gnosis_core::profile::Profile;
 use gnosis_git::{validate_branch, validate_repository};
 use serde::{Deserialize, Serialize};
-use toml_edit::DocumentMut;
+use toml_edit::{DocumentMut, Item, Table, TableLike};
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -34,18 +34,43 @@ pub(crate) struct Manifest {
     pub schema: Profile,
 }
 
+/// A lowercase letter is one that lowercases to itself, which keeps caseless
+/// scripts. Letter numbers like `ⅰ` are numeric, so only ASCII digits remain.
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.nfc().eq(name.chars())
+        && name.split('-').all(|word| {
+            !word.is_empty()
+                && word.chars().all(|ch| {
+                    ch.is_ascii_digit()
+                        || (ch.is_alphabetic() && !ch.is_numeric() && ch.to_lowercase().eq([ch]))
+                })
+        })
+}
+
 pub(crate) fn validate_name(name: &str) -> Result<()> {
     ensure!(
-        !name.is_empty()
-            && name.len() <= 255
-            && name.nfc().eq(name.chars())
-            && name.split('-').all(|word| !word.is_empty()
-                && word
-                    .chars()
-                    .all(|ch| ch.is_alphanumeric() && !ch.is_uppercase())),
+        valid_name(name),
         "invalid pack name {name:?}: use lowercase words separated by single hyphens"
     );
     Ok(())
+}
+
+/// A new group follows the author's content as ordinary tables: one table per
+/// source and one line per pin, so later pin updates stay readable in diffs.
+fn appended(entries: &dyn TableLike, nested: bool) -> Result<Item> {
+    let mut table = Table::new();
+    table.set_implicit(nested);
+    for (name, entry) in entries.iter() {
+        let entry = if nested {
+            entry.clone().into_table().map(Item::Table)
+        } else {
+            entry.clone().into_value().map(Item::Value)
+        };
+        table.insert(name, entry.map_err(|_| anyhow!("invalid source or pin"))?);
+    }
+    Ok(Item::Table(table))
 }
 
 impl Manifest {
@@ -67,8 +92,20 @@ impl Manifest {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let manifest: Self = toml::from_str(std::str::from_utf8(bytes)?)
-            .context("invalid gnosis.toml; 0.3 workspaces are not automatically converted")?;
+        let text = std::str::from_utf8(bytes)?;
+        let manifest: Self = toml::from_str(text).map_err(|error| {
+            // 0.3 manifests required `format` and listed `packages` and `dependencies`.
+            let legacy = toml::from_str::<toml::Table>(text).is_ok_and(|table| {
+                ["format", "packages", "dependencies"]
+                    .iter()
+                    .any(|key| table.contains_key(*key))
+            });
+            anyhow::Error::new(error).context(if legacy {
+                "invalid gnosis.toml; 0.3 workspaces are not automatically converted"
+            } else {
+                "invalid gnosis.toml"
+            })
+        })?;
         for source in manifest.sources.values() {
             validate_repository(&source.git)?;
             validate_branch(&source.branch)?;
@@ -108,16 +145,19 @@ impl Manifest {
         let before = std::str::from_utf8(before)?;
         let mut doc = before.parse::<DocumentMut>()?;
         let desired = toml_edit::ser::to_document(self)?;
+        let mut extra = DocumentMut::new();
         for group in ["sources", "packs"] {
             let entries = desired[group]
                 .as_table_like()
                 .context("expected a manifest table")?;
             if !doc.contains_key(group) {
                 if !entries.is_empty() {
-                    doc[group] = desired[group].clone();
+                    extra.insert(group, appended(entries, group == "sources")?);
                 }
                 continue;
             }
+            // `[sources.name]` headers parse as an implicit parent; keep that layout.
+            let nested = doc[group].as_table().is_some_and(Table::is_implicit);
             let table = doc[group]
                 .as_table_like_mut()
                 .context("invalid manifest table")?;
@@ -131,7 +171,15 @@ impl Manifest {
             }
             for (name, entry) in entries.iter() {
                 let Some(existing) = table.get_mut(name) else {
-                    table.insert(name, entry.clone());
+                    let entry = if nested {
+                        entry
+                            .clone()
+                            .into_table()
+                            .map_or_else(|item| item, Item::Table)
+                    } else {
+                        entry.clone()
+                    };
+                    table.insert(name, entry);
                     continue;
                 };
                 for (field, value) in entry
@@ -152,6 +200,17 @@ impl Manifest {
         }
         // toml_edit normalizes line endings on output.
         let mut rendered = doc.to_string();
+        if !extra.is_empty() {
+            // After everything, so leading and trailing comments stay in place.
+            if !rendered.is_empty() {
+                rendered += if rendered.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+            }
+            rendered += &extra.to_string();
+        }
         if !before.ends_with('\n') && rendered.ends_with('\n') {
             rendered.pop();
         }
@@ -267,5 +326,60 @@ mod tests {
         assert!(std::str::from_utf8(&rendered)?.contains(before));
         assert_eq!(Manifest::parse(&rendered)?.packs["risk"].source, "risk");
         Ok(())
+    }
+
+    #[test]
+    fn new_groups_are_appended_as_tables_below_the_authors_comments() -> Result<()> {
+        let origin = |git: &str| Source {
+            git: git.into(),
+            branch: "main".into(),
+        };
+        for before in [
+            "# Local rules\n[schema.Rule]\nfields = ['owner']\n",
+            "# Mine\n",
+        ] {
+            let mut manifest = Manifest::parse(before.as_bytes())?;
+            manifest.pin("risk", origin("https://example.org/a"), "a".repeat(40));
+            let rendered = String::from_utf8(manifest.render(Some(before.as_bytes()))?)?;
+            assert!(rendered.starts_with(before), "{rendered}");
+            assert!(rendered.contains("\n[sources.risk]\ngit = \"https://example.org/a\"\n"));
+            assert!(rendered.contains("\n[packs]\nrisk = { source = \"risk\", revision = "));
+            let mut manifest = Manifest::parse(rendered.as_bytes())?;
+            manifest.pin("other", origin("https://example.org/b"), "b".repeat(40));
+            let again = String::from_utf8(manifest.render(Some(rendered.as_bytes()))?)?;
+            assert!(again.starts_with(&rendered[..rendered.find("[packs]").unwrap()]));
+            assert!(again.contains("\n[sources.other]\ngit = \"https://example.org/b\"\n"));
+            assert!(!again.contains("= { git"), "{again}");
+            assert_eq!(Manifest::parse(again.as_bytes())?.packs.len(), 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn names_are_lowercase_words_with_ascii_digits() {
+        for name in ["risk", "økonomi-2", "æøå", "中文", "straße", "a1-b2"] {
+            assert!(valid_name(name), "{name}");
+        }
+        for name in [
+            "ǅemal", "x²", "Risk", "ⅰ", "١٢", "a--b", "-a", "a-", "a_b", "a b", "",
+        ] {
+            assert!(validate_name(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_legacy_manifests_mention_the_0_3_format() {
+        let message = |bytes: &[u8]| format!("{:#}", Manifest::parse(bytes).unwrap_err());
+        for typo in [
+            &b"[schema.Rule]\nfield = ['title']"[..],
+            b"[schemas.Rule]\n",
+            b"[x",
+        ] {
+            let error = message(typo);
+            assert!(error.starts_with("invalid gnosis.toml: "), "{error}");
+            assert!(!error.contains("0.3"), "{error}");
+        }
+        let error = message(b"format = 1\npackages = ['risk']\n");
+        assert!(error.contains("0.3 workspaces are not automatically converted"));
     }
 }

@@ -2,7 +2,7 @@
 okf_version: '0.3'
 title: gnosis-info
 x-gnosis-owner: '@sander-ed'
-description: Gnosis 0.4.1 guide for people and assistants. Begin with start-here.md. Examples illustrate the tool, not your business policy.
+description: Gnosis 0.5 guide for people and assistants. Begin with start-here.md. Examples illustrate the tool, not your business policy.
 ---
 # gnosis-info
 

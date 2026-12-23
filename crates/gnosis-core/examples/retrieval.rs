@@ -15,6 +15,8 @@ fn passage(path: &str, text: String) -> Passage {
         path: path.into(),
         heading: String::new(),
         bytes: 0..text.len(),
+        line: 1,
+        row: false,
         text,
         kind: "Rule".into(),
         subject: None,

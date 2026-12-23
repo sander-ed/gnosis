@@ -9,7 +9,7 @@ use crate::passage::Passage;
 #[cfg(test)]
 mod tests;
 mod wording;
-use wording::{Bound, Duration, Wording, tokenize};
+use wording::{Bound, Quantity, Wording, tokenize};
 
 #[derive(Debug, Serialize)]
 pub struct Cue {
@@ -19,6 +19,9 @@ pub struct Cue {
     pub text_bytes: Option<Range<usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds: Option<u64>,
+    /// Calendar durations (months and years) as months.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub months: Option<u64>,
 }
 
 impl Cue {
@@ -27,14 +30,16 @@ impl Cue {
             value: value.into(),
             text_bytes: None,
             seconds: None,
+            months: None,
         }
     }
 
-    fn duration(d: &Duration) -> Self {
+    fn quantity(d: &Quantity) -> Self {
         Self {
             value: d.compact(),
             text_bytes: Some(d.bytes.clone()),
-            seconds: Some(d.seconds),
+            seconds: d.seconds(),
+            months: d.months(),
         }
     }
 
@@ -45,6 +50,7 @@ impl Cue {
             value,
             text_bytes: Some(bytes),
             seconds: None,
+            months: None,
         })
     }
 }
@@ -66,11 +72,11 @@ impl Trigger {
         }
     }
 
-    fn durations(kind: &'static str, a: &Duration, b: &Duration) -> Self {
+    fn quantities(kind: &'static str, a: &Quantity, b: &Quantity) -> Self {
         Self {
             kind,
-            candidate: Some(Cue::duration(a)),
-            other: Some(Cue::duration(b)),
+            candidate: Some(Cue::quantity(a)),
+            other: Some(Cue::quantity(b)),
         }
     }
 }
@@ -81,6 +87,8 @@ pub struct Comparison {
     pub triggers: Vec<Trigger>,
     pub explanation: String,
     pub action: String,
+    /// Shared content words over all content words of the compared wording, 0 to 1.
+    pub similarity: f64,
 }
 
 /// Compare one candidate returned by retrieval. A shared number, date or
@@ -89,12 +97,58 @@ pub fn compare(draft: &Passage, other: &Passage) -> Option<Comparison> {
     compare_against(draft)(other)
 }
 
-/// Tokenize the query once for all hits in its shortlist.
+/// Compare one passage with others. `Prepared` analyzes it once for many.
 pub fn compare_against(draft: &Passage) -> impl Fn(&Passage) -> Option<Comparison> + '_ {
-    let left = tokenize(&draft.text);
-    move |other| {
-        let comparison = compare_content(draft, other, &left)?;
-        Some(apply_context(draft, other, comparison))
+    let tokens = tokenize(&draft.text);
+    move |other| Draft::new(draft, &tokens).compare(other)
+}
+
+/// A passage prepared for comparison with all hits of its query.
+pub struct Prepared<'a> {
+    passage: &'a Passage,
+    tokens: Vec<wording::Token<'a>>,
+}
+
+impl<'a> Prepared<'a> {
+    pub fn new(passage: &'a Passage) -> Self {
+        Self {
+            passage,
+            tokens: tokenize(&passage.text),
+        }
+    }
+
+    pub fn comparer(&self) -> impl Fn(&Passage) -> Option<Comparison> + '_ {
+        let draft = Draft::new(self.passage, &self.tokens);
+        move |other| draft.compare(other)
+    }
+}
+
+struct Draft<'a> {
+    passage: &'a Passage,
+    tokens: &'a [wording::Token<'a>],
+    whole: Wording<'a>,
+    sentences: Vec<Wording<'a>>,
+    single: bool,
+}
+
+impl<'a> Draft<'a> {
+    fn new(passage: &'a Passage, tokens: &'a [wording::Token<'a>]) -> Self {
+        let mut whole = Wording::new(tokens);
+        whole.row = passage.row;
+        let mut split = wording::sentences(&passage.text, tokens).peekable();
+        let single = split.peek().is_none_or(|s| s.len() == tokens.len());
+        Self {
+            passage,
+            tokens,
+            whole,
+            sentences: if single { vec![] } else { unique(split) },
+            single,
+        }
+    }
+
+    fn compare(&self, other: &Passage) -> Option<Comparison> {
+        let comparison = compare_content(self, other)?;
+        Some(apply_context(self.passage, other, comparison))
     }
 }
 
@@ -135,17 +189,17 @@ fn apply_context(draft: &Passage, other: &Passage, mut comparison: Comparison) -
             _ => {}
         }
     }
-    if different {
+    // Context labels qualify a difference; similar wording stays an overlap.
+    let conflict = comparison.relation == "possible_conflict";
+    if different && conflict {
         comparison.relation = "different_context";
         comparison.action =
             "Check whether the labeled contexts overlap; both passages may apply.".into();
-    } else if missing {
+    } else if missing && conflict {
         comparison.relation = "uncertain";
         comparison.action =
             "Clarify the missing context before treating these as the same claim.".into();
-    } else if comparison.relation == "possible_conflict"
-        && (draft.scope.is_none() || draft.effective.is_none())
-    {
+    } else if conflict && (draft.scope.is_none() || draft.effective.is_none()) {
         comparison
             .explanation
             .push_str(" Shared scope and effective period are not established.");
@@ -186,56 +240,130 @@ fn apply_context(draft: &Passage, other: &Passage, mut comparison: Comparison) -
     comparison
 }
 
-fn compare_content(
-    draft: &Passage,
-    other: &Passage,
-    left: &[wording::Token<'_>],
-) -> Option<Comparison> {
+// The first cell of a table row is its key. Rows about different keys share
+// layout and vocabulary but never make competing claims.
+fn row_key(p: &Passage) -> Option<String> {
+    p.row.then(|| {
+        let key = p.text.split(" | ").next().unwrap_or_default();
+        key.split_whitespace()
+            .flat_map(str::chars)
+            .flat_map(char::to_lowercase)
+            .collect()
+    })
+}
+
+fn compare_content(prepared: &Draft<'_>, other: &Passage) -> Option<Comparison> {
+    let draft = prepared.passage;
     let same_heading = draft.heading == other.heading;
-    if same_heading && draft.text == other.text && draft.kind == other.kind {
+    // A copied paragraph is a duplicate wherever it sits; a short shared
+    // phrase under another heading is just overlap.
+    let copied = draft.text == other.text && draft.text.chars().count() >= 80;
+    if draft.text == other.text && (same_heading && draft.kind == other.kind || copied) {
+        let (cue, explanation) = if same_heading {
+            ("heading + body", "The heading and body match exactly.")
+        } else {
+            ("body", "The text matches exactly under different headings.")
+        };
         return Some(Comparison {
             relation: "duplicate",
-            triggers: vec![Trigger::pair("exact", "heading + body", "heading + body")],
-            explanation: "The heading and body match exactly.".into(),
+            triggers: vec![Trigger::pair("exact", cue, cue)],
+            explanation: explanation.into(),
             action: "Reference the existing wording if it applies to the same scope and period."
                 .into(),
+            similarity: 1.0,
         });
     }
+    if let (Some(x), Some(y)) = (row_key(draft), row_key(other))
+        && x != y
+    {
+        return None;
+    }
     let right = tokenize(&other.text);
-    let (mut a, mut b) = (Wording::new(left), Wording::new(&right));
-    if let Some(opening) = a.opposing_opening(left, &draft.text, &b) {
-        a = opening;
-    } else if let Some(opening) = b.opposing_opening(&right, &other.text, &a) {
-        b = opening;
+    let mut b = Wording::new(&right);
+    b.row = other.row;
+    let left = prepared.tokens;
+    let mut a = &prepared.whole;
+    let opening;
+    if let Some(found) = a.opposing_opening(left, &draft.text, &b) {
+        opening = found;
+        a = &opening;
+    } else if let Some(found) = b.opposing_opening(&right, &other.text, a) {
+        b = found;
     }
-    let paragraph = compare_wording(draft, other, &a, &b, false);
-    if paragraph
-        .as_ref()
-        .is_some_and(|c| c.relation == "possible_conflict")
-    {
-        return paragraph;
-    }
-    let mut xs = wording::sentences(&draft.text, left).peekable();
     let mut ys = wording::sentences(&other.text, &right).peekable();
-    if xs.peek().is_none_or(|s| s.len() == left.len())
-        && ys.peek().is_none_or(|s| s.len() == right.len())
+    let single = prepared.single && ys.peek().is_none_or(|s| s.len() == right.len());
+    // Similarity describes the passages, whichever sentences matched.
+    let union = a.terms.union(&b.terms).count();
+    let similarity = if union == 0 {
+        0.0
+    } else {
+        let shared = a.terms.intersection(&b.terms).count();
+        (shared as f64 / union as f64 * 100.0).round() / 100.0
+    };
+    let found = compare_matches(prepared, other, a, &b, single, ys);
+    found.map(|mut c| {
+        c.similarity = similarity;
+        c
+    })
+}
+
+fn compare_matches<'a>(
+    prepared: &Draft<'_>,
+    other: &Passage,
+    a: &Wording<'_>,
+    b: &Wording<'_>,
+    single: bool,
+    ys: impl Iterator<Item = &'a [wording::Token<'a>]>,
+) -> Option<Comparison> {
+    let draft = prepared.passage;
+    let left = prepared.tokens;
+    // An "or", an "unless" or a value only changes a claim within its own sentence.
+    let paragraph = compare_wording(draft, other, a, b, false, single);
+    if single
+        || paragraph
+            .as_ref()
+            .is_some_and(|c| c.relation == "possible_conflict")
     {
         return paragraph;
     }
-    let right = ys.map(Wording::new).collect::<Vec<_>>();
-    let mut best = paragraph;
-    for x in xs.map(Wording::new) {
+    let right = unique(ys);
+    let single_left;
+    let left: &[Wording<'_>] = if prepared.single {
+        single_left = [Wording::new(left)];
+        &single_left
+    } else {
+        &prepared.sentences
+    };
+    let mut conflict: Option<Comparison> = None;
+    let mut sentence: Option<Comparison> = None;
+    // Two very long lists keep their passage-level comparison only.
+    if left.len() * right.len() > 20_000 {
+        return paragraph;
+    }
+    for x in left {
         for y in &right {
-            if let Some(mut c) = compare_wording(draft, other, &x, y, true) {
+            if let Some(mut c) = compare_wording(draft, other, x, y, true, true) {
                 c.explanation.insert_str(0, "Matching sentences: ");
-                if c.relation == "possible_conflict" {
-                    return Some(c);
+                let slot = if c.relation == "possible_conflict" {
+                    &mut conflict
+                } else {
+                    &mut sentence
+                };
+                if slot.as_ref().is_none_or(|k| c.similarity > k.similarity) {
+                    *slot = Some(c);
                 }
-                best.get_or_insert(c);
             }
         }
     }
-    best
+    conflict.or(paragraph).or(sentence)
+}
+
+// Repeated sentences give the same comparisons; compare each once.
+fn unique<'a>(sentences: impl Iterator<Item = &'a [wording::Token<'a>]>) -> Vec<Wording<'a>> {
+    wording::distinct(sentences)
+        .map(Wording::new)
+        .filter(|w| !w.terms.is_empty())
+        .collect()
 }
 
 fn compare_wording(
@@ -244,28 +372,63 @@ fn compare_wording(
     a: &Wording<'_>,
     b: &Wording<'_>,
     sentence: bool,
+    // Both sides are single sentences: a clause or a value can be compared.
+    local: bool,
 ) -> Option<Comparison> {
     let same_heading = !sentence && draft.heading == other.heading;
+    let shared = a.terms.intersection(&b.terms).count();
+    // Passages of one document share its subject and property; that alone
+    // says nothing about two of its paragraphs.
     let keyed = !sentence
+        && draft.path != other.path
+        && shared > 0
         && draft.subject.is_some()
         && draft.subject == other.subject
         && draft.property.is_some()
         && draft.property == other.property;
-    let shared = a.terms.intersection(&b.terms).count();
     let longer = a.terms.len().max(b.terms.len());
+    let union = a.terms.union(&b.terms).count();
     let aligned = a.shape == b.shape;
-    let quantities = a.duration.as_ref().zip(b.duration.as_ref());
-    if sentence && (shared < 2 || shared * 2 < longer) {
+    // Sentences with little in common can't match; skip the costly checks.
+    if sentence && shared * 5 < union {
         return None;
     }
-    let clause = a.changed_clause(b);
+    // A changed clause already requires the rest of the claim to line up,
+    // and a paired value the words around it.
+    let clause = local
+        .then(|| a.changed_clause(b, if sentence { 2 } else { 1 }))
+        .flatten();
+    // Different identifiers or ISO dates usually mean different cases.
+    let titles = [
+        wording::heading_numbers(&draft.heading),
+        wording::heading_numbers(&other.heading),
+    ];
+    // Different identifiers, ISO dates or years usually mean different cases,
+    // and so do two examples.
+    let example = |p: &Passage| p.kind.eq_ignore_ascii_case("example");
+    let cases = a.numbers != b.numbers
+        || !a.years.is_empty() && !b.years.is_empty() && a.years != b.years
+        || example(draft) && example(other);
+    let pairs = if local && !cases {
+        a.paired(b, [&titles[0], &titles[1]])
+    } else {
+        vec![]
+    };
+    // A value difference needs sentences about the same thing, or passages
+    // that declare the same subject and property.
+    let anchored = (keyed || shared * 5 >= union) && pairs.iter().any(|(x, y)| x.differs(y));
+    let quantities = (!pairs.is_empty()).then_some(pairs);
+    // A short shared sentence such as "See the policy." is not overlap.
+    if sentence && clause.is_none() && !anchored && (shared < 3 || shared * 2 < longer) {
+        return None;
+    }
     let extension =
         clause.is_some() && (a.shape.starts_with(&b.shape) || b.shape.starts_with(&a.shape));
     let heading_anchor = same_heading && !Wording::new(&tokenize(&draft.heading)).terms.is_empty();
     let similar = shared * 2 >= longer && (shared >= 2 || heading_anchor && shared > 0);
     let short_claim = (same_heading && shared > 0 && (aligned || extension))
         || (heading_anchor && quantities.is_some() && (a.terms == b.terms || extension));
-    if !keyed && !similar && !short_claim {
+    if !keyed && !similar && !short_claim && clause.is_none() && !anchored {
         return None;
     }
 
@@ -275,30 +438,34 @@ fn compare_wording(
         |p: &Passage| p.kind.eq_ignore_ascii_case("rule") || p.kind.eq_ignore_ascii_case("policy");
     let mut evidence = Vec::new();
     let mut triggers = Vec::new();
-    if draft.kind != other.kind {
-        triggers.push(Trigger::pair("type", &draft.kind, &other.kind));
-    }
     let (relation, action) = if draft_obs && rule(other) || other_obs && rule(draft) {
         evidence
             .push("An observation describes a case; a rule or policy prescribes behavior.".into());
-        if let Some((x, y)) = quantities {
-            let (value, policy) = if draft_obs { (x, y) } else { (y, x) };
-            if value.bound == Bound::Value
+        // Show the values side by side; say whether an observed value meets
+        // a stated bound when the units allow it.
+        for (x, y) in quantities.iter().flatten().filter(|(x, y)| x.differs(y)) {
+            let (value, policy) = if draft_obs { (*x, *y) } else { (*y, *x) };
+            let kind = if value.bound == Bound::Value
                 && policy.bound != Bound::Value
+                && value.measure == policy.measure
                 && a.negations + b.negations == 0
-                && (keyed || a.terms == b.terms)
             {
-                let position = if policy.includes(value.seconds) {
+                let position = if policy.includes(value.amount) {
                     "within"
                 } else {
                     "outside"
                 };
-                triggers.push(Trigger::durations(position, x, y));
                 evidence.push(format!(
                     "If the measure is the same, the observed {} is {position} the stated bound ({}).",
-                    value.label, policy.description()
+                    value.label,
+                    policy.description()
                 ));
-            }
+                position
+            } else {
+                evidence.push(threshold_change(x, y));
+                x.measure.kind()
+            };
+            triggers.push(Trigger::quantities(kind, x, y));
         }
         (
             "observation_vs_rule",
@@ -331,24 +498,29 @@ fn compare_wording(
             evidence.push("Otherwise similar wording contains a negation on only one side.".into());
             difference = true;
         }
-        if let Some((x, y)) = quantities {
-            if (x.bound != y.bound || x.seconds != y.seconds)
-                && (aligned || shared >= 4 && a.reordered_duration(b))
-            {
-                let kind = if x.seconds == y.seconds {
-                    "boundary"
-                } else {
-                    "duration"
-                };
-                triggers.push(Trigger::durations(kind, x, y));
-                evidence.push(threshold_change(x, y));
+        if let Some(pairs) = &quantities {
+            // Pairs already share the words around each value.
+            let changed: Vec<_> = pairs.iter().filter(|(x, y)| x.differs(y)).collect();
+            if !changed.is_empty() && (anchored || aligned) {
+                for (x, y) in changed {
+                    let kind = if x.same_value(y) {
+                        "boundary"
+                    } else {
+                        x.measure.kind()
+                    };
+                    triggers.push(Trigger::quantities(kind, x, y));
+                    evidence.push(threshold_change(x, y));
+                }
                 difference = true;
-            } else if x.seconds == y.seconds {
-                triggers.push(Trigger::durations("equal_duration", x, y));
-                evidence.push(format!(
-                    "Both durations normalize to {} seconds.",
-                    x.seconds
-                ));
+            } else if let [(x, y)] = pairs.as_slice()
+                && x.same_value(y)
+                && x.measure.kind() == "duration"
+            {
+                triggers.push(Trigger::quantities("equal_duration", x, y));
+                evidence.push(match x.seconds() {
+                    Some(seconds) => format!("Both durations normalize to {seconds} seconds."),
+                    None => format!("Both durations normalize to {} months.", x.amount),
+                });
             }
         }
         let same_measurement = keyed
@@ -363,12 +535,7 @@ fn compare_wording(
             )
         } else {
             if evidence.is_empty() {
-                evidence.push(if draft.kind != other.kind {
-                    format!(
-                        "Related wording appears under different types: {:?} vs {:?}.",
-                        draft.kind, other.kind
-                    )
-                } else if keyed {
+                evidence.push(if keyed {
                     let key = format!(
                         "{} / {}",
                         draft.subject.as_deref()?,
@@ -394,22 +561,33 @@ fn compare_wording(
             )
         }
     };
+    if draft.kind != other.kind {
+        evidence.push(format!(
+            "The documents have different types: {:?} vs {:?}.",
+            draft.kind, other.kind
+        ));
+    }
 
     Some(Comparison {
         relation,
         triggers,
         explanation: evidence.join(" "),
         action: action.into(),
+        similarity: if union == 0 {
+            0.0
+        } else {
+            (shared as f64 / union as f64 * 100.0).round() / 100.0
+        },
     })
 }
 
-fn threshold_change(draft: &Duration, other: &Duration) -> String {
-    if draft.seconds == other.seconds
+fn threshold_change(draft: &Quantity, other: &Quantity) -> String {
+    if draft.same_value(other)
         && draft.bound != Bound::Value
         && other.bound != Bound::Value
-        && draft.includes(draft.seconds) != other.includes(draft.seconds)
+        && draft.includes(draft.amount) != other.includes(draft.amount)
     {
-        let side = if draft.includes(draft.seconds) {
+        let side = if draft.includes(draft.amount) {
             "draft"
         } else {
             "existing passage"
@@ -420,19 +598,23 @@ fn threshold_change(draft: &Duration, other: &Duration) -> String {
             other.description(),
             draft.label
         )
-    } else if draft.seconds == other.seconds {
+    } else if draft.same_value(other) {
         format!(
             "The threshold wording differs: {} vs {}.",
             draft.description(),
             other.description()
         )
+    } else if draft.measure != other.measure {
+        format!(
+            "Values differ and use different units: draft {} vs existing {}.",
+            draft.description(),
+            other.description()
+        )
     } else {
         format!(
-            "Durations differ: draft {} ({} seconds) vs existing {} ({} seconds).",
+            "Values differ: draft {} vs existing {}.",
             draft.description(),
-            draft.seconds,
-            other.description(),
-            other.seconds
+            other.description()
         )
     }
 }

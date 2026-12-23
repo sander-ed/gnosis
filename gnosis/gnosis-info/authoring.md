@@ -3,7 +3,7 @@ type: Reference
 title: Authoring
 status: stable
 sources:
-  - resource: https://github.com/sander-ed/gnosis/blob/v0.4.1/docs/usage.md
+  - resource: https://github.com/sander-ed/gnosis/blob/main/docs/usage.md
 ---
 # Authoring
 
@@ -27,4 +27,4 @@ gnosis create equipment --owner "Library services" -d "Equipment loan rules"
 gnosis new equipment rules/late-returns --type Rule --title "Late equipment returns" --body "An unrenewed equipment loan is late more than 24 hours after its due time."
 ```
 
-`new` creates a draft and index entry. [Validate edits](reports.md) before approval. For [guided intake](ingest.md), leave the destination path unused.
+`new` creates a draft and index entry. Before approval, run `gnosis lint` and `gnosis check --candidate gnosis/equipment/rules/late-returns.md -o llm`, then [read the report](reports.md). For [guided intake](ingest.md), leave the destination path unused.

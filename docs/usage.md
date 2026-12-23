@@ -1,4 +1,4 @@
-# Gnosis 0.4.2 user and contributor guide
+# Gnosis 0.5.0 user and contributor guide
 
 Keep business rules in readable Markdown, distribute them with Git, and
 check a draft before it changes what your team reads. Gnosis can show where
@@ -83,6 +83,12 @@ this instruction, or put it in the project's existing assistant instructions:
 For a chat without repository access, attach the guide's Markdown files and
 only the project context you are authorized to share.
 
+Two optional [agent skills](../skills) give an assistant concrete steps
+without assuming a workflow: `gnosis-check` runs `lint` and `check` and says
+how to handle each finding, and `gnosis-write` writes concepts that follow the
+[pack schema](../gnosis/gnosis-info/schema.md). Copy a skill folder into your
+assistant's skills directory, for example `.agents/skills/`.
+
 ## Write a pack
 
 In a publishing repository:
@@ -143,59 +149,89 @@ sections = ["Boundary"]
 ```
 
 `gnosis lint` now requires those nonempty fields and an exact heading for
-locally authored `Rule` concepts. Imports and standalone bundles don't inherit
-your schema. `stale_after` review reminders and `status: deprecated` with
-`superseded_by` are advisory. Being due for review is not evidence of being wrong.
+locally authored `Rule` concepts. Once a schema exists, other types get a
+`schema.unknown-type` warning, which catches typos such as `type: rule`;
+declare a type without requirements with an empty `[schema.Example]` table.
+Imports and standalone bundles don't inherit your schema. `stale_after`
+review reminders and `status: deprecated` with `superseded_by` are advisory.
+Being due for review is not evidence of being wrong. A `status` other than
+`draft`, `stable` or `deprecated` gets an `okf.status` warning. The
+[pack schema](../gnosis/gnosis-info/schema.md) lists every field and type.
 
 For a quick check while editing, `gnosis lint --pack bank-risk-default` reads
 only the named pack's files and still applies local policy. Repeat `--pack`
 to check a set of packs. In contrast, `gnosis lint gnosis/bank-risk-default`
 checks that directory as standalone OKF, without project requirements. Use
 unfiltered `gnosis lint` in CI to check every pack, including missing imports,
-root indexes and owner metadata.
+root indexes, owner metadata and links to missing files in sibling packs
+(`pack.unresolved-link`), which `gnosis add` would refuse.
 
 ## Compare a draft
 
 ```sh
 gnosis check
+gnosis check -o llm
+gnosis check --pack bank-risk-default --against credit-policy
 gnosis check --candidate ./draft.md
 gnosis check --candidate ./draft.md --replaces bank-risk-default/rules/threshold.md
-gnosis check --candidate ./draft.md --output llm
-gnosis check --pack bank-risk-default --output md
+gnosis check --limit 0 --output md
 ```
 
 `lint`, `check` and `demo` accept `--output` (`-o`): `human` (default), `md` for
 Markdown, `json` (also `--json`) for the full versioned report, or `llm` for
-compact JSON evidence without the explanation and action templates. These
+compact JSON with short excerpts and no explanation or action templates. These
 are local renderers of the same Rust rules. No model generates the text.
 
 ```text
 possible conflict  scope: ?  effective: ?
   boundary: A >= 90 days  |  B > 90 days
   A  Retail loans default after [at least 90 days].
+     draft.md:7  Default
   B  Retail loans default after [more than 90 days].
+     gnosis/bank-risk-default/rules/threshold.md:13  Retail default threshold
 ```
 
-Brackets mark the cue even without color. A is the candidate, B the retrieved
-passage; neither is a verdict. `?` means unknown. In machine output, `reasons`
-describe retrieval; `triggers` show the comparison cues. Cue `text_bytes`
-index the extracted passage `text`, **not** the Markdown file. Passage `bytes`
-index the original file. See the [report guide](../gnosis/gnosis-info/reports.md).
+Brackets mark the cue even without color. A is the checked passage, B the
+retrieved one; neither is a verdict. `?` means unknown. Locations are
+`path:line`; `(import)` marks a pack from another repository. See the
+[report guide](../gnosis/gnosis-info/reports.md) for every relation and cue.
+
+**What is compared.** Without `--candidate`, `check` audits every locally
+authored pack (all packs if none are local) against all installed packs,
+imports included. Pairs between two imported passages are left to their
+owners. `--pack NAME` chooses the packs to audit and `--against NAME` the packs
+to compare with; both repeat. A draft is compared with all installed packs,
+or with those named by `--against` (or `--pack`).
+
+**Ranking and limits.** Every passage is checked. Findings are ranked:
+possible conflicts first (with or without context labels), then
+observations against rules, duplicates and overlaps, each by `similarity`
+(shared content words, 0 to 1). `--limit` (default 50, `0` for all) cuts the
+list after ranking; `coverage.findings` and `coverage.relations` count
+everything, and `outcome: limited` with `coverage.truncated` means findings
+were left out. Exit codes: `0` checked (findings are advice), `1` invalid
+documents in the checked packs, `2` nothing checked. Check reports use
+`schema_version` 2; lint reports keep version 1.
 
 Use a typed Markdown file or an entire bundle for `--candidate`. For a single
 file, `--replaces PACK/PATH.md` resolves links at its proposed location and
 excludes that prior document, not matching text elsewhere. An in-place
-candidate excludes itself. Use `gnosis check` to audit installed packs instead.
-Repeat `--pack NAME` to limit the search. Neither mode installs a draft.
+candidate excludes itself. Neither mode installs a draft. A malformed document
+in a pack that is only compared with, not checked, doesn't stop the check; it
+is reported as `check.skipped`.
 
-**Experimental, nonblocking advice.** Retrieval groups copies by wording and
-context. It uses heading-weighted BM25, exact matches and subject/property
-keys, with space for changed quantities and negations. It compares at most
-32 groups per passage and returns at most 128 findings. Sampling can miss a
-match. `coverage.truncated` signals cutoffs, not whether a claim is correct.
-Inspect the original passages before choosing to reference, revise or keep both.
-English and Bokmål cues cover some negations and single whole-number durations,
-not arbitrary SQL, compound constraints, translations or general paraphrases.
+**Experimental, nonblocking advice.** Retrieval uses heading-weighted BM25,
+exact matches and subject/property keys, and compares at most 32 groups per
+passage; `coverage.bounded` counts queries that hit that bound. Comparison
+works sentence by sentence. It pairs numbers with units (time, calendar
+months and years, money, percentages, dates and counted days such as
+`working days` or `skoledager`) by the words around them, and checks bounds
+such as `more than`, `at least`, `minst`, `inntil` and `senest`. It flags a
+negation, or an `or`/`unless` clause that adds wording the other side lacks.
+Numbers in names (`30-dagersregelen`, `12-month regime`) or in the heading,
+rows with different first cells, two `Example` documents, and one template
+applied to different subjects are not compared. English and Bokmål are
+supported. Paraphrases, translations and arbitrary SQL are not.
 
 Only these comparisons and guided draft checks open the search index. It
 contains local text, lives under the user cache (override with an absolute
@@ -321,16 +357,18 @@ gnosis lint ./bundle --json
 ```
 
 No initialization or Git access is needed. `lint` checks Markdown encoding,
-YAML frontmatter, reserved files and local references. Untyped notes and
-unresolved links produce warnings. JSON locations use zero-based UTF-8 byte
-ranges with an exclusive end. Exit codes for lint: `0` no blocking findings
-(including limited searches), `1` structural or schema errors, `2` incomplete
-check or nothing to check. This is not a full conformance test. Plain lint
-does not score text. `list`, `show`, `lint`, `check` and `ingest` support `--json`.
+YAML frontmatter, reserved files and local references. A leading UTF-8 byte
+order mark is accepted. Untyped notes and unresolved links produce warnings.
+JSON locations use zero-based UTF-8 byte ranges with an exclusive end, plus a
+one-based `line`. Exit codes for lint: `0` no blocking findings, `1`
+structural or schema errors, `2` incomplete check or nothing to check. This is
+not a full conformance test. Plain lint does not score text. `list`, `show`,
+`lint`, `check` and `ingest` support `--json`.
 
-Without a path, `lint` checks each pack separately if `gnosis.toml` exists,
-otherwise the current directory as one bundle. `-C <directory>` selects the
-project root for any command. Old 0.3 workspace manifests are not migrated.
+Without a path, `lint` checks each pack separately if `gnosis.toml` or a
+`gnosis/` directory exists, otherwise the current directory as one bundle.
+`-C <directory>` selects the project root for any command; a missing directory
+is an error. Old 0.3 workspace manifests are not migrated.
 
 ## Components
 

@@ -38,8 +38,11 @@ pub(super) fn check(files: &Files) -> Vec<Diagnostic> {
 /// Standalone bundles can be Git checkouts. Never descend into hidden entries
 /// or load binary assets just to check whether a Markdown link resolves.
 pub(super) fn paths(root: &Path) -> Result<BTreeSet<String>> {
+    let meta = root
+        .symlink_metadata()
+        .with_context(|| format!("reading {}", root.display()))?;
     ensure!(
-        root.symlink_metadata()?.is_dir(),
+        meta.is_dir(),
         "expected a bundle directory: {}",
         root.display()
     );
@@ -59,7 +62,8 @@ pub(super) fn paths(root: &Path) -> Result<BTreeSet<String>> {
             let kind = entry.file_type()?;
             ensure!(
                 kind.is_dir() || kind.is_file(),
-                "unsupported bundle entry: {path}"
+                "unsupported bundle entry (symlinks and special files are not allowed): {}",
+                root.join(&path).display()
             );
             if kind.is_dir() {
                 pending.push((entry.path(), format!("{path}/")));
@@ -93,6 +97,44 @@ fn bundle(root: &Path, profile: Option<&Profile>, today: &str) -> Result<(usize,
         profile.is_some(),
         |_, _| Ok(()),
     )
+}
+
+/// Relative links into sibling packs install those packs as dependencies, so
+/// `gnosis add` refuses a missing target. That makes it an error, reported
+/// while the author can still fix it.
+fn unresolved(root: &Path, links: Vec<(String, Vec<concept::PackLink>)>) -> Vec<Diagnostic> {
+    let mut diagnostics = vec![];
+    for (path, links) in links {
+        // A reference-style link and its definition name the same target.
+        let mut seen = BTreeSet::new();
+        for link in links {
+            if !seen.insert((link.pack.clone(), link.target.clone())) {
+                continue;
+            }
+            let pack = root.join("gnosis").join(&link.pack);
+            let message = if !pack.join("index.md").is_file() {
+                format!(
+                    "Link points to pack {:?}, which is not installed.",
+                    link.pack
+                )
+            } else if pack.join(&link.target).symlink_metadata().is_err() {
+                format!(
+                    "Link points to missing entry {:?} in pack {:?}; `gnosis add` refuses this pack.",
+                    link.target, link.pack
+                )
+            } else {
+                continue;
+            };
+            diagnostics.push(Diagnostic {
+                path: path.clone(),
+                bytes: link.span,
+                severity: Severity::Error,
+                code: "pack.unresolved-link",
+                message,
+            });
+        }
+    }
+    diagnostics
 }
 
 /// An audit must validate and index the very same bytes, even during edits.
@@ -230,7 +272,8 @@ pub fn lint_packs(root: &Path, selected: &[String]) -> Result<(usize, Vec<Diagno
     let today = today();
     let plain = Profile::default();
     let (manifest, before) = Manifest::read(root)?;
-    if before.is_none() && selected.is_empty() {
+    // A project with packs in gnosis/ is a workspace, even before gnosis.toml.
+    if before.is_none() && selected.is_empty() && !root.join("gnosis").is_dir() {
         return bundle(root, None, &today);
     }
     let mut diagnostics = vec![];
@@ -242,7 +285,27 @@ pub fn lint_packs(root: &Path, selected: &[String]) -> Result<(usize, Vec<Diagno
         } else {
             &manifest.schema
         };
-        bundle(&root.join("gnosis").join(name), Some(profile), &today)
+        let dir = root.join("gnosis").join(name);
+        let mut links = vec![];
+        let (count, mut diagnostics) = scan(
+            &dir,
+            &paths(&dir)?,
+            Some(profile),
+            &today,
+            true,
+            |path, bytes| {
+                if let Some(bytes) = bytes
+                    && let Ok(found) = concept::pack_links(name, path, bytes)
+                    && !found.is_empty()
+                {
+                    links.push((path.to_owned(), found));
+                }
+                Ok(())
+            },
+        )?;
+        diagnostics.extend(unresolved(root, links));
+        diagnostics.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok((count, diagnostics))
     })?;
     for (name, (n, findings)) in packs.iter().zip(results) {
         count += n;

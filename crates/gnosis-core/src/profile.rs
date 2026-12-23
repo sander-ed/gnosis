@@ -96,6 +96,28 @@ fn review(
             message,
         });
     };
+    // Once a project declares its types, an undeclared one is usually a typo.
+    if !profile.is_empty() && !profile.contains_key(kind) {
+        let declared: Vec<_> = profile.keys().map(String::as_str).collect();
+        let hint = declared
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(kind))
+            .map_or_else(
+                || {
+                    format!(
+                        "Declared: {}. Add [schema.{kind:?}] to allow it.",
+                        declared.join(", ")
+                    )
+                },
+                |name| format!("Did you mean {name:?}?"),
+            );
+        report(
+            Severity::Warning,
+            "schema.unknown-type",
+            0..doc.offset,
+            format!("Type {kind:?} is not declared in gnosis.toml. {hint}"),
+        );
+    }
     if let Some(rule) = profile.get(kind) {
         for field in &rule.fields {
             let value = fields
@@ -272,8 +294,11 @@ mod tests {
         assert!(issues[1].message.contains("tags"));
         assert_eq!(issues[2].code, "schema.missing-section");
         assert_eq!(issues[2].bytes.start, input.find("##").unwrap());
+        let custom = check("a.md", b"---\ntype: rule\n---", &profile, "2026-06-01");
+        assert_eq!(custom[0].code, "schema.unknown-type");
+        assert!(custom[0].message.contains("Did you mean \"Rule\""));
+        assert_eq!(custom[0].severity, Severity::Warning);
         for (path, text) in [
-            ("a.md", "---\ntype: Custom\nx-new: 1\n---"),
             ("index.md", input),
             (".hidden/x.md", input),
             ("a.md", "---\ntype: ["),

@@ -66,6 +66,11 @@ impl Ui {
     }
 
     fn pack(&self, pack: &Pack) {
+        if let Some(error) = &pack.error {
+            let note = format!("(invalid: {})", line(error));
+            println!("{}  {}", self.title(&pack.name), self.paint("1;31", &note));
+            return;
+        }
         let origin = pack
             .source
             .as_ref()
@@ -102,9 +107,13 @@ impl Ui {
                 self.pack(pack);
             }
             if home {
+                let first = packs
+                    .iter()
+                    .find(|p| p.error.is_none())
+                    .unwrap_or(&packs[0]);
                 println!(
                     "\n  {}    {}    {}",
-                    self.title(&format!("gnosis show {}", packs[0].name)),
+                    self.title(&format!("gnosis show {}", first.name)),
                     self.title("gnosis lint"),
                     self.title("gnosis sync --dry-run")
                 );
@@ -135,7 +144,9 @@ impl Ui {
             .map(|s| {
                 let n = s.parse::<usize>().context("expected a pack number")?;
                 ensure!((1..=offers.len()).contains(&n), "unknown pack number {n}");
-                Ok(offers[n - 1].name.clone())
+                let pack = &offers[n - 1];
+                ensure!(pack.error.is_none(), "pack {} is invalid", pack.name);
+                Ok(pack.name.clone())
             })
             .collect()
     }
@@ -173,33 +184,38 @@ impl Ui {
         }
     }
 
-    pub fn diagnostics(&self, diagnostics: &[Diagnostic]) {
-        for d in diagnostics {
+    pub fn diagnostics(&self, diagnostics: &[Diagnostic], lines: &[Option<usize>]) {
+        for (i, d) in diagnostics.iter().enumerate() {
             let severity = match d.severity {
                 Severity::Error => self.paint("1;31", "error"),
                 Severity::Warning => self.paint("1;33", "warning"),
             };
+            let place = match lines.get(i).copied().flatten() {
+                Some(line) => format!("{}:{line}", self::line(&d.path)),
+                None => self::line(&d.path),
+            };
             println!(
-                "{severity} [{}] {}:{}..{}\n  {}",
+                "{severity} [{}] {place}\n  {}",
                 d.code,
-                line(&d.path),
-                d.bytes.start,
-                d.bytes.end,
-                line(&d.message)
+                self::line(&d.message)
             );
         }
     }
 
-    pub fn analysis(&self, report: &DraftCheck) {
-        self.diagnostics(&report.diagnostics);
+    pub fn analysis(&self, report: &DraftCheck, lines: &[Option<usize>]) {
+        self.diagnostics(&report.diagnostics, lines);
         for f in &report.findings {
             let label = f.relation.replace('_', " ");
             let context = report::context(f);
-            println!(
-                "{}  {}",
-                self.paint("1;35", &label),
-                self.paint("2", &context)
-            );
+            if context.is_empty() {
+                println!("{}", self.paint("1;35", &label));
+            } else {
+                println!(
+                    "{}  {}",
+                    self.paint("1;35", &label),
+                    self.paint("2", &context)
+                );
+            }
             for t in &f.triggers {
                 let kind = t.kind.replace('_', " ");
                 let a = line(report::value(&t.candidate));
@@ -214,12 +230,12 @@ impl Ui {
                     );
                 }
             }
-            for (side, p, text) in report::excerpts(f, *self, true) {
+            for (side, p, text) in report::excerpts(f, *self, Some((80, 150))) {
                 let color = if side == "A" { "1;36" } else { "1;33" };
                 println!(
                     "  {}  {text}\n     {}",
                     self.paint(color, side),
-                    self.paint("2", &report::location(p))
+                    self.paint("2", &report::location(report, p))
                 );
             }
             if f.copies > 1 {
@@ -228,21 +244,21 @@ impl Ui {
             println!();
         }
         let c = &report.coverage;
+        if c.findings != 0 {
+            println!(
+                "{}: {}",
+                count_label(c.findings, "finding"),
+                report::summary(report)
+            );
+        }
         println!(
-            "{} in {} | {} | {}",
+            "{} in {} | {}",
             count_label(c.documents, "document"),
             count_label(c.packs.len(), "pack"),
             count_label(c.compared, "comparison"),
-            count_label(report.findings.len(), "suggestion")
         );
-        if report.truncated {
-            println!(
-                "{}",
-                self.paint(
-                    "1;33",
-                    "Search limited: not all matches were examined or shown."
-                )
-            );
+        if let Some(note) = report::limited(report) {
+            println!("{}", self.paint("1;33", &note));
         }
         println!("Experimental · wording only · no match does not imply agreement");
     }

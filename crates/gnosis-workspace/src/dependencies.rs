@@ -4,10 +4,14 @@ use gnosis_core::concept::{PackLink, pack_links};
 
 use super::*;
 
+fn document(path: &str) -> bool {
+    path.ends_with(".md") && !path.split('/').any(|part| part.starts_with('.'))
+}
+
 pub(super) fn links(name: &str, files: &Files) -> Result<Vec<(String, PackLink)>> {
     let mut links = Vec::new();
     for (path, bytes) in files {
-        if !path.ends_with(".md") || path.split('/').any(|part| part.starts_with('.')) {
+        if !document(path) {
             continue;
         }
         for link in pack_links(name, path, bytes).map_err(|d| anyhow::anyhow!("{}", d.message))? {
@@ -18,16 +22,49 @@ pub(super) fn links(name: &str, files: &Files) -> Result<Vec<(String, PackLink)>
     Ok(links)
 }
 
+/// Imported packs that locally authored packs link to, each with one local
+/// pack that links to it. Lint reports malformed drafts; their links can't be known.
+pub(super) fn linked_from_local(
+    root: &Path,
+    manifest: &Manifest,
+) -> Result<BTreeMap<String, String>> {
+    let mut linked = BTreeMap::new();
+    for local in directories(root)?
+        .into_iter()
+        .filter(|p| !manifest.packs.contains_key(p))
+    {
+        // Drafts in progress may hold anything; lint reports what's wrong.
+        let dir = root.join("gnosis").join(&local);
+        for path in lint::paths(&dir).unwrap_or_default() {
+            if !document(&path) {
+                continue;
+            }
+            let Ok(bytes) = lint::read_markdown(&dir.join(&path)) else {
+                continue;
+            };
+            for link in pack_links(&local, &path, &bytes).unwrap_or_default() {
+                if manifest.packs.contains_key(&link.pack) {
+                    linked.entry(link.pack).or_insert_with(|| local.clone());
+                }
+            }
+        }
+    }
+    Ok(linked)
+}
+
 /// Resolve the entire graph before staging any files. A pack name must have one origin.
+/// `kept` are imports to keep as dependencies, such as those local packs link to.
 pub(super) fn plan(
     root: &Path,
     store: &mut Sources,
     manifest: &mut Manifest,
     roots: BTreeMap<String, Source>,
+    kept: BTreeMap<String, Source>,
     sync: bool,
 ) -> Result<Vec<Change>> {
     let installed = directories(root)?;
     let mut queue = VecDeque::from_iter(roots.clone());
+    queue.extend(kept);
     let mut visited = BTreeSet::new();
     let mut denied = BTreeSet::new();
     let mut contents = BTreeMap::new();
@@ -65,6 +102,14 @@ pub(super) fn plan(
             }
         } else {
             check_destination(root, &installed, &name)?;
+        }
+        if sync && !indirect {
+            let (repo, _) = store.open(&owner.git, Some(&owner.branch))?;
+            ensure!(
+                repo.has_pack(&name),
+                "{name} no longer exists at its origin {}; run `gnosis remove {name}`",
+                owner.git
+            );
         }
         let (revision, files) = resolve(store, &name, &owner)?;
         let edges = links(&name, &files)?;
@@ -129,6 +174,7 @@ pub(super) fn plan(
 }
 
 /// Keep shared dependencies, but let a root and its private cycles leave together.
+/// Dependencies that locally authored packs link to stay too.
 pub(super) fn removals(root: &Path, manifest: &mut Manifest, name: &str) -> Result<Vec<Change>> {
     ensure!(
         manifest.packs.contains_key(name),
@@ -141,6 +187,10 @@ pub(super) fn removals(root: &Path, manifest: &mut Manifest, name: &str) -> Resu
         .filter(|(other, pin)| !pin.indirect && other.as_str() != name)
         .map(|(other, _)| other.clone())
         .collect();
+    for (pack, local) in linked_from_local(root, manifest)? {
+        ensure!(pack != name, "cannot remove {name}: required by {local}");
+        queue.push_back(pack);
+    }
     let mut keep = BTreeSet::new();
     while let Some(other) = queue.pop_front() {
         if !keep.insert(other.clone()) || !installed.contains(&other) {
