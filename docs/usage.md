@@ -9,17 +9,17 @@ two passages differ. A business expert decides what should happen.
 The package is `gnosis-pack`. The executable is `gnosis`. The `gnosis`
 package on PyPI is unrelated.
 
-For Apple Silicon Macs, install the release wheel directly from GitHub:
-
-```sh
-uv add --dev https://github.com/sander-ed/gnosis/releases/download/v0.4.1/gnosis_pack-0.4.1-py3-none-macosx_11_0_arm64.whl
-uv run gnosis demo
-```
-
-For published releases, uv selects the wheel automatically:
+Install the published package on an Apple Silicon Mac:
 
 ```sh
 uv add --dev gnosis-pack
+uv run gnosis demo
+```
+
+While PyPI publication is pending, install the release wheel directly:
+
+```sh
+uv add --dev https://github.com/sander-ed/gnosis/releases/download/v0.4.1/gnosis_pack-0.4.1-py3-none-macosx_11_0_arm64.whl
 uv run gnosis demo
 ```
 

@@ -12,20 +12,21 @@ The preview wheel targets Apple Silicon Macs. [uv](https://docs.astral.sh/uv/)
 installs it without a Rust toolchain or repository checkout. Linux is tested
 in CI but has no distribution yet.
 
-Add the v0.4.1 release to a project:
+Add Gnosis to a project:
 
 ```sh
-uv add --dev https://github.com/sander-ed/gnosis/releases/download/v0.4.1/gnosis_pack-0.4.1-py3-none-macosx_11_0_arm64.whl
+uv add --dev gnosis-pack
 uv run gnosis demo
 ```
 
 Or install it as a standalone tool:
 
 ```sh
-uv tool install https://github.com/sander-ed/gnosis/releases/download/v0.4.1/gnosis_pack-0.4.1-py3-none-macosx_11_0_arm64.whl
+uv tool install gnosis-pack
 gnosis demo
 ```
 
+If the PyPI upload is pending, [install the release wheel](docs/usage.md#install-with-uv).
 The demo compares two versions of a rule in a temporary workspace.
 It runs offline without a model.
 
