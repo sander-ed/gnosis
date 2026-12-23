@@ -194,7 +194,7 @@ mod tests {
     fn edits_pins_without_reformatting_schema_or_unrelated_values() -> Result<()> {
         let before = "# author preferences\n[schema.Rule] # local only\nfields=['title']\n\
                       sections = [ 'Eksempler', ] # note\n\n\
-                      [sources.remote]\ngit = '/repo'\nbranch='main'\n\n\
+                      [sources.remote]\ngit = 'https://example.org/repo'\nbranch='main'\n\n\
                       [packs]\nold = {source='remote', revision = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"} # pin\n";
         let mut manifest = Manifest::parse(before.as_bytes())?;
         assert_eq!(manifest.schema["Rule"].sections, ["Eksempler"]);
@@ -223,7 +223,7 @@ mod tests {
         manifest.pin(
             "risk",
             Source {
-                git: "/repo".into(),
+                git: "https://example.org/repo".into(),
                 branch: "main".into(),
             },
             "d".repeat(40),
@@ -241,7 +241,7 @@ mod tests {
         manifest.pin(
             "risk",
             Source {
-                git: "/repo".into(),
+                git: "https://example.org/repo".into(),
                 branch: "main".into(),
             },
             "a".repeat(40),

@@ -14,6 +14,8 @@ mod tests;
 const MAX_TERMS: usize = 24;
 const POSTINGS_PER_LANE: usize = 64;
 const EXTRA_LOCATIONS: usize = 4;
+/// Per-passage group budget shared by workspace reports and offline evaluation.
+pub const CANDIDATE_LIMIT: usize = 32;
 
 #[derive(Debug)]
 pub struct Search<'a> {

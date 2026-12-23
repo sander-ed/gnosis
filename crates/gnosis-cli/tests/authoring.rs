@@ -75,6 +75,68 @@ fn authoring_is_linked_offline_and_never_replaces_existing_work() {
 }
 
 #[test]
+fn scoped_structure_keeps_policy_without_reading_other_bodies_or_creating_an_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = &dir.path().join("project");
+    project(root);
+    run(root, &["create", "other", "--owner", "Other"], 0);
+    fs::write(
+        root.join("gnosis/other/malformed.md"),
+        "---\ntype: [\n---\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("gnosis.toml"),
+        "[schema.Rule]\nsections=['Boundary']\n",
+    )
+    .unwrap();
+    let report: Value =
+        serde_json::from_str(&run(root, &["lint", "--pack", "risk", "--json"], 1)).unwrap();
+    assert_eq!(report["coverage"]["packs"], serde_json::json!(["risk"]));
+    assert_eq!(report["coverage"]["documents"], 2);
+    assert_eq!(report["diagnostics"].as_array().unwrap().len(), 1);
+    assert_eq!(report["diagnostics"][0]["code"], "schema.missing-section");
+    run(root, &["lint", "gnosis/risk"], 0);
+    run(root, &["lint", "--pack", "absent"], 2);
+    assert!(!dir.path().join("cache").exists());
+}
+
+#[test]
+fn broken_workspace_indexes_block_audits_but_not_standalone_okf() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = &dir.path().join("project");
+    project(root);
+    let index = root.join("gnosis/risk/index.md");
+    fs::write(&index, "---\nokf_version: '0.3'\n---\n# Risk\n").unwrap();
+    for missing in [false, true] {
+        if missing {
+            fs::remove_file(&index).unwrap();
+        }
+        for args in [vec!["lint", "--json"], vec!["lint", "--overlap", "--json"]] {
+            let report: Value = serde_json::from_str(&run(root, &args, 1)).unwrap();
+            assert_eq!(report["diagnostics"][0]["code"], "pack.invalid-index");
+            assert_eq!(report["diagnostics"][0]["path"], "gnosis/risk/index.md");
+        }
+        run(root, &["lint", "gnosis/risk"], 0);
+    }
+}
+
+#[test]
+fn large_markdown_is_rejected_before_it_can_enter_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = &dir.path().join("project");
+    project(root);
+    let file = fs::File::create(root.join("gnosis/risk/oversized.md")).unwrap();
+    file.set_len(16 * 1024 * 1024 + 1).unwrap();
+    for args in [vec!["lint", "--json"], vec!["lint", "--overlap", "--json"]] {
+        let report: Value = serde_json::from_str(&run(root, &args, 2)).unwrap();
+        assert!(report["error"].as_str().unwrap().contains("16 MiB"));
+        assert_eq!(report["coverage"]["complete"], false);
+    }
+    assert!(!dir.path().join("cache").exists());
+}
+
+#[test]
 fn candidate_reuses_unchanged_documents_and_recovers_from_cache_loss() {
     let dir = tempfile::tempdir().unwrap();
     let root = &dir.path().join("project");

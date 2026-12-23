@@ -1,14 +1,15 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use gnosis_core::profile::{Lineage, Profile};
-use gnosis_core::{Diagnostic, concept};
+use gnosis_core::{Diagnostic, Severity, concept, inspect_index};
 
-use super::{Files, Manifest, directories};
+use super::{Files, Manifest, selected_packs};
 
 pub(super) fn today() -> String {
     let elapsed = SystemTime::now()
@@ -63,12 +64,6 @@ pub(super) fn paths(root: &Path) -> Result<BTreeSet<String>> {
             if kind.is_dir() {
                 pending.push((entry.path(), format!("{path}/")));
             } else {
-                if name.ends_with(".md") {
-                    ensure!(
-                        entry.metadata()?.len() <= 16 * 1024 * 1024,
-                        "{path} exceeds 16 MiB"
-                    );
-                }
                 files.insert(path);
             }
         }
@@ -76,12 +71,39 @@ pub(super) fn paths(root: &Path) -> Result<BTreeSet<String>> {
     Ok(files)
 }
 
-pub(super) fn bundle(
-    root: &Path,
-    profile: &Profile,
-    today: &str,
-) -> Result<(usize, Vec<Diagnostic>)> {
+pub(super) fn read_markdown(path: &Path) -> Result<Vec<u8>> {
+    const MAX: usize = 16 * 1024 * 1024;
+    let mut bytes = Vec::with_capacity(2048);
+    fs::File::open(path)
+        .with_context(|| format!("reading {}", path.display()))?
+        .take(MAX as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX, "{} exceeds 16 MiB", path.display());
+    Ok(bytes)
+}
+
+fn bundle(root: &Path, profile: Option<&Profile>, today: &str) -> Result<(usize, Vec<Diagnostic>)> {
     let files = paths(root)?;
+    let plain = Profile::default();
+    scan(
+        root,
+        &files,
+        Some(profile.unwrap_or(&plain)),
+        today,
+        profile.is_some(),
+        |_, _| Ok(()),
+    )
+}
+
+/// An audit must validate and index the very same bytes, even during edits.
+pub(super) fn scan(
+    root: &Path,
+    files: &BTreeSet<String>,
+    profile: Option<&Profile>,
+    today: &str,
+    workspace: bool,
+    mut visit: impl FnMut(&str, Option<&[u8]>) -> Result<()>,
+) -> Result<(usize, Vec<Diagnostic>)> {
     let contains = |path: &str| {
         if files.contains(path) {
             return true;
@@ -92,17 +114,36 @@ pub(super) fn bundle(
             .next()
             .is_some_and(|name| name.starts_with(&prefix))
     };
-    let read = |path: &str| fs::read(root.join(path)).with_context(|| format!("reading {path}"));
+    let read = |path: &str| read_markdown(&root.join(path));
     let index = files
         .contains("index.md")
         .then(|| read("index.md"))
         .transpose()?;
-    let legacy = index
-        .as_deref()
-        .is_none_or(|bytes| concept::legacy_paths(bytes).unwrap_or(false));
-    let mut docs = files.iter().filter(|name| name.ends_with(".md")).peekable();
+    let legacy = profile.is_some()
+        && index
+            .as_deref()
+            .is_none_or(|bytes| concept::legacy_paths(bytes).unwrap_or(false));
+    let mut docs = files.iter().peekable();
     let mut lineage = Lineage::default();
     let mut diagnostics = vec![];
+    if workspace {
+        let result = index
+            .as_deref()
+            .context("missing root index.md")
+            .and_then(inspect_index);
+        if let Err(error) = result {
+            if profile.is_none() {
+                return Err(error.context(format!("invalid pack {}", root.display())));
+            }
+            diagnostics.push(Diagnostic {
+                path: "index.md".into(),
+                bytes: 0..0,
+                severity: Severity::Error,
+                code: "pack.invalid-index",
+                message: error.to_string(),
+            });
+        }
+    }
     let mut count = 0;
     // Keep the root index for version-dependent path resolution. Other bodies
     // live for just one bounded batch, even for bundles larger than memory.
@@ -110,17 +151,26 @@ pub(super) fn bundle(
         let mut batch = vec![];
         let mut size = 0;
         for path in docs.by_ref() {
+            if !path.ends_with(".md") {
+                visit(path, None)?;
+                continue;
+            }
             let bytes = match (path.as_str(), index.as_deref()) {
                 ("index.md", Some(bytes)) => Cow::Borrowed(bytes),
                 _ => Cow::Owned(read(path)?),
             };
+            visit(path, Some(&bytes))?;
+            count += 1;
+            if profile.is_none() {
+                continue;
+            }
             size += bytes.len();
             batch.push((path.as_str(), bytes));
             if size >= 8 * 1024 * 1024 || batch.len() >= 1024 {
                 break;
             }
         }
-        count += batch.len();
+        let Some(profile) = profile else { break };
         diagnostics.extend(gnosis_core::lint(
             index.as_deref(),
             batch.iter().map(|(path, bytes)| (*path, bytes.as_ref())),
@@ -169,31 +219,30 @@ pub(super) fn per_pack<T: Send>(
 }
 
 pub fn lint(root: &Path, path: Option<PathBuf>) -> Result<(usize, Vec<Diagnostic>)> {
+    match path {
+        Some(path) => bundle(&root.join(path), None, &today()),
+        None => lint_packs(root, &[]),
+    }
+}
+
+/// Limit file reads to selected packs without dropping the authored-pack profile.
+pub fn lint_packs(root: &Path, selected: &[String]) -> Result<(usize, Vec<Diagnostic>)> {
     let today = today();
     let plain = Profile::default();
-    if let Some(path) = path {
-        return bundle(&root.join(path), &plain, &today);
-    }
     let (manifest, before) = Manifest::read(root)?;
-    if before.is_none() {
-        return bundle(root, &plain, &today);
+    if before.is_none() && selected.is_empty() {
+        return bundle(root, None, &today);
     }
     let mut diagnostics = vec![];
     let mut count = 0;
-    let packs = directories(root)?;
-    for name in manifest.packs.keys() {
-        ensure!(
-            packs.contains(name),
-            "import {name} missing; run `gnosis sync`"
-        );
-    }
+    let packs = selected_packs(root, &manifest, selected)?;
     let results = per_pack(&packs, |name| {
         let profile = if manifest.packs.contains_key(name) {
             &plain
         } else {
             &manifest.schema
         };
-        bundle(&root.join("gnosis").join(name), profile, &today)
+        bundle(&root.join("gnosis").join(name), Some(profile), &today)
     })?;
     for (name, (n, findings)) in packs.iter().zip(results) {
         count += n;
@@ -209,24 +258,24 @@ pub fn lint(root: &Path, path: Option<PathBuf>) -> Result<(usize, Vec<Diagnostic
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gnosis_core::Severity;
 
     #[test]
     fn schema_is_local_to_authored_packs() -> Result<()> {
         let dir = tempfile::tempdir_in(".")?;
         let root = dir.path();
         let config = "[schema.Rule]\nfields=['title']\nsections=['Examples']\n\
-                      [sources.team]\ngit='/repo'\nbranch='main'\n\
+                      [sources.team]\ngit='https://example.org/repo'\nbranch='main'\n\
                       [packs.upstream]\nsource='team'\nrevision='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n";
         fs::write(root.join("gnosis.toml"), config)?;
         let bytes = b"---\ntype: Rule\n---";
         for name in ["authored", "upstream"] {
             let pack = root.join("gnosis").join(name);
             fs::create_dir_all(&pack)?;
+            fs::write(pack.join("index.md"), "---\nx-gnosis-owner: Team\n---\n")?;
             fs::write(pack.join("rule.md"), bytes)?;
         }
         let (count, issues) = lint(root, None)?;
-        assert_eq!(count, 2);
+        assert_eq!(count, 4);
         assert_eq!(issues.len(), 2);
         assert!(issues.iter().all(|d| {
             d.path == "gnosis/authored/rule.md"

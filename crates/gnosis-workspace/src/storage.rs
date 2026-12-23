@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use unicode_normalization::UnicodeNormalization;
 
+mod recovery;
+pub use recovery::recover;
+use recovery::{Digest, Plan, pack_digest};
+
 const FILE_LIMIT: usize = 16 * 1024 * 1024;
 const PACK_LIMIT: usize = 256 * 1024 * 1024;
 const STAGE: &str = ".gnosis-stage";
@@ -31,7 +35,7 @@ pub(super) fn ensure_idle(root: &Path) -> Result<()> {
     let stage = root.join(STAGE);
     ensure!(
         metadata(&stage)?.is_none(),
-        "operation in progress or interrupted; inspect {} before retrying",
+        "operation in progress or interrupted; run `gnosis recover` when idle or inspect {}",
         stage.display()
     );
     Ok(())
@@ -179,6 +183,18 @@ fn check_names(dir: &Path, targets: &BTreeMap<String, &str>) -> Result<()> {
     Ok(())
 }
 
+fn check_root(root: &Path) -> Result<()> {
+    ensure!(directory(root)?, "workspace not found: {}", root.display());
+    check_names(
+        root,
+        &BTreeMap::from([
+            (key("gnosis"), "gnosis"),
+            (key(MANIFEST), MANIFEST),
+            (key(STAGE), STAGE),
+        ]),
+    )
+}
+
 fn check_manifest(path: &Path, expected: Option<&[u8]>) -> Result<()> {
     let actual = metadata(path)?
         .map(|meta| read_file(path, &meta, FILE_LIMIT))
@@ -226,20 +242,25 @@ fn move_to(from: &Path, to: &Path) -> Result<()> {
         .with_context(|| format!("cannot move {} to {}", from.display(), to.display()))
 }
 
-struct Undo<'a> {
+struct Undo {
     from: PathBuf,
     to: PathBuf,
-    installed: Option<&'a Files>,
+    installed: Option<Digest>,
 }
 
-fn rollback(undo: Vec<Undo<'_>>, created: bool, packs: &Path) -> Result<()> {
+fn rollback(undo: Vec<Undo>, created: bool, packs: &Path) -> Result<()> {
     let mut result = Ok(());
     for step in undo.into_iter().rev() {
-        let restored = match step.installed {
-            Some(files) => check_pack(&step.from, Some(files)),
-            None => Ok(()),
-        }
-        .and_then(|()| move_to(&step.from, &step.to));
+        let restored = (|| {
+            if let Some(expected) = step.installed {
+                ensure!(
+                    pack_digest(&read_pack(&step.from)?) == expected,
+                    "pack changed: {}",
+                    step.from.display()
+                );
+            }
+            move_to(&step.from, &step.to)
+        })();
         result = result.and(restored);
     }
     if created && result.is_ok() {
@@ -264,6 +285,7 @@ pub(crate) fn apply(
     );
     let mut targets = BTreeMap::new();
     for change in &changes {
+        crate::validate_name(&change.name)?;
         component(&change.name)?;
         ensure!(
             targets
@@ -278,15 +300,7 @@ pub(crate) fn apply(
     }
 
     let check = || -> Result<bool> {
-        ensure!(directory(root)?, "workspace not found: {}", root.display());
-        check_names(
-            root,
-            &BTreeMap::from([
-                (key("gnosis"), "gnosis"),
-                (key(MANIFEST), MANIFEST),
-                (key(STAGE), STAGE),
-            ]),
-        )?;
+        check_root(root)?;
         check_manifest(&manifest, manifest_before)?;
         let exists = directory(&packs)?;
         if exists {
@@ -299,14 +313,13 @@ pub(crate) fn apply(
     };
     ensure!(directory(root)?, "workspace not found: {}", root.display());
     ensure_idle(root)?;
-    check()?;
+    let had_packs = check()?;
     if !manifest_changed && changes.iter().all(|c| c.before == c.after) {
         return Ok(());
     }
 
-    // Exclusive mkdir is both our lock and the recovery location. Never clean up
-    // a directory we didn't create, or let a destructor discard failed backups.
-    let mut builder = fs::DirBuilder::new();
+    let plan = Plan::new(had_packs, manifest_before, manifest_after, &changes);
+    let builder = &mut fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -318,9 +331,8 @@ pub(crate) fn apply(
     let old = stage.join("old");
     let new = stage.join("new");
     let next_manifest = stage.join("new-gnosis.toml");
-    let mut undo = Vec::new();
-    let mut created = false;
-    let result = (|| -> Result<()> {
+    let lock = (|| -> Result<File> {
+        let mut lock = Plan::begin(root)?;
         fs::create_dir(&new)?;
         fs::create_dir(&old)?;
         if manifest_changed {
@@ -331,7 +343,21 @@ pub(crate) fn apply(
                 stage_pack(&new.join(&change.name), files)?;
             }
         }
-        if !check()? && changes.iter().any(|c| c.after.is_some()) {
+        plan.record(root, &mut lock)?;
+        Ok(lock)
+    })()
+    .with_context(|| {
+        format!(
+            "staging failed before any swaps; incomplete data retained at {}",
+            stage.display()
+        )
+    })?;
+
+    let mut undo = Vec::new();
+    let mut created = false;
+    let result = (|| -> Result<()> {
+        ensure!(check()? == had_packs, "gnosis directory changed");
+        if !had_packs && changes.iter().any(|c| c.after.is_some()) {
             fs::create_dir(&packs)?;
             created = true;
         }
@@ -353,7 +379,7 @@ pub(crate) fn apply(
                 undo.push(Undo {
                     from: live,
                     to: staged,
-                    installed: Some(files),
+                    installed: Some(pack_digest(files)),
                 });
             }
         }
@@ -381,7 +407,7 @@ pub(crate) fn apply(
             stage.display()
         );
     }
-    fs::remove_dir_all(&stage).with_context(|| {
+    Plan::finish(root, lock, Some((&plan, result.is_ok()))).with_context(|| {
         format!(
             "cannot clean up {}; transaction result: {result:?}",
             stage.display()
@@ -469,7 +495,7 @@ mod tests {
             Undo {
                 from: live.clone(),
                 to: dir.join("staged"),
-                installed: Some(&files),
+                installed: Some(pack_digest(&files)),
             },
         ];
         assert!(rollback(undo, false, dir).is_err());

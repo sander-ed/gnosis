@@ -94,6 +94,8 @@ enum Command {
     },
     /// Delete an import and its local edits. Never removes authored packs.
     Remove { name: String },
+    /// Restore an interrupted workspace transaction when its files are unambiguous.
+    Recover,
     /// Try a 90-day threshold review in a disposable offline workspace.
     Demo(ReportOptions),
 }
@@ -101,7 +103,7 @@ enum Command {
 #[derive(clap::Args)]
 struct Lint {
     /// Inspect a standalone bundle without applying workspace policy.
-    #[arg(conflicts_with_all = ["candidate", "overlap"])]
+    #[arg(conflicts_with_all = ["candidate", "overlap", "pack"])]
     path: Option<PathBuf>,
     /// Compare a draft .md file or bundle against installed packs, without installing it.
     #[arg(long, value_name = "PATH", conflicts_with = "overlap")]
@@ -112,19 +114,15 @@ struct Lint {
     /// Look for duplicate wording and possible conflicts in installed packs.
     #[arg(long)]
     overlap: bool,
-    /// Limit comparison to named packs (repeatable).
+    /// Limit workspace checks to named packs (repeatable), keeping project policy.
     #[arg(long, value_name = "NAME")]
     pack: Vec<String>,
     #[command(flatten)]
     report: ReportOptions,
 }
 
-fn lint(root: &Path, args: Lint, ui: Ui) -> Result<ExitCode> {
+fn lint(root: &Path, mut args: Lint, ui: Ui) -> Result<ExitCode> {
     let analysis = args.candidate.is_some() || args.overlap;
-    ensure!(
-        analysis || args.pack.is_empty(),
-        "--pack needs --candidate or --overlap"
-    );
     let report = if analysis {
         workspace::analyze(
             root,
@@ -133,10 +131,17 @@ fn lint(root: &Path, args: Lint, ui: Ui) -> Result<ExitCode> {
             args.replaces.as_deref(),
         )?
     } else {
-        let (documents, diagnostics) = workspace::lint(root, args.path)?;
+        args.pack.sort();
+        args.pack.dedup();
+        let (documents, diagnostics) = if args.pack.is_empty() {
+            workspace::lint(root, args.path)?
+        } else {
+            workspace::lint_packs(root, &args.pack)?
+        };
         workspace::DraftCheck {
             diagnostics,
             coverage: workspace::Coverage {
+                packs: args.pack,
                 documents,
                 ..Default::default()
             },
@@ -170,6 +175,9 @@ fn lint(root: &Path, args: Lint, ui: Ui) -> Result<ExitCode> {
         if analysis {
             ui.analysis(&report);
         } else {
+            if !report.coverage.packs.is_empty() {
+                println!("Packs: {}", report.coverage.packs.join(", "));
+            }
             ui.diagnostics(&report.diagnostics);
         }
         let warnings = report
@@ -378,6 +386,13 @@ fn run(cli: Cli, ui: Ui) -> Result<ExitCode> {
         Command::Remove { name } => {
             workspace::remove(root, &name)?;
             ui.done(&format!("Removed {name}"));
+        }
+        Command::Recover => {
+            if workspace::recover(root)? {
+                ui.done("Recovered the workspace. Review the changes before continuing.");
+            } else {
+                ui.done("No interrupted transaction.");
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

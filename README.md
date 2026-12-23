@@ -1,286 +1,48 @@
-# Gnosis 0.4.0 preview
+# Gnosis
 
-Keep business rules in readable Markdown, distribute them with Git, and
-check a draft before it changes what your team reads. Gnosis can show where
-two passages differ. A business expert decides what should happen.
+A command-line tool for sharing business rules and definitions across Git repositories.
 
-## Try it in 30 seconds
+```console
+$ gnosis create billing --owner Finance
+Created gnosis/billing/index.md
 
-From this checkout with stable Rust:
+$ gnosis new billing rules/revenue --body "Revenue excludes sales tax."
+Created gnosis/billing/rules/revenue.md and linked it from index.md
+
+$ gnosis lint
+Checked 2 documents: passed
+```
+
+The `billing` directory is a **context pack**. It contains plain Markdown
+that people and AI assistants can read without installing Gnosis.
+
+Finance maintains the pack in its own repository. Other projects can
+[import it](docs/usage.md#install-and-update-packs) and review updates with
+`git diff`. Gnosis records the Git revision in `gnosis.toml`.
+
+## Installation
+
+[uv](https://docs.astral.sh/uv/) installs the native executable for your
+platform. No Rust toolchain or repository checkout required.
+
+For an unpublished build, replace `gnosis-pack` below with the
+[URL or path to your platform's wheel](docs/usage.md#install-with-uv).
+
+Add Gnosis to a project:
 
 ```sh
-cargo run --locked -- demo
+uv add --dev gnosis-pack
+uv run gnosis demo
 ```
 
-The demo creates a temporary pack, writes a rule, then compares a draft.
-**More than 90 days** and **at least 90 days** give different answers on
-day 90. The CLI shows both passages and the boundary, not a winner.
-Nothing is added to your project. No model, network or account is needed
-to run the built binary.
-
-To put this checkout on your PATH:
+Or install it as a standalone tool:
 
 ```sh
-cargo install --locked --path crates/gnosis-cli
-gnosis -V
+uv tool install gnosis-pack
+gnosis demo
 ```
 
-`cargo build` alone doesn't replace an installed CLI. If a previous install
-still wins, check `type -a gnosis` or use `cargo run --locked -- <command>`.
-Run `gnosis` to see the current workspace. Use `-C <directory>` to work
-elsewhere. Colors follow the terminal and `NO_COLOR`; override with
-`--color always` or `--color never`.
+The demo compares two versions of a rule in a temporary workspace.
+It runs offline without a model.
 
-To install in a separate uv project instead, build a native wheel here with
-`uv build --wheel`, then run `uv add --dev /path/to/the-built.whl` in that
-project. Use `uv run gnosis` there. Building requires Rust; installing a compatible
-wheel does not. Git is required to fetch packs. This is a native executable,
-not a Python import. There is no public release of this preview.
-
-## Give an assistant Gnosis context
-
-[gnosis-info](gnosis/gnosis-info/index.md) is a standalone user guide, separate
-from this project's internal product decisions. It covers the pack and project
-schemas, how to interview an author, how to interpret comparisons and when to
-pause for independent review or an owner decision.
-
-In this checkout, start at [start-here.md](gnosis/gnosis-info/start-here.md).
-From another project, once the pack is committed on the source branch:
-
-```sh
-gnosis add https://github.com/sander-ed/gnosis.git gnosis-info
-gnosis show gnosis-info start-here
-```
-
-Use `--branch NAME` on `add` if the pack is on a nondefault branch.
-`add` installs files, not a background agent. Give a repository-aware assistant
-this instruction, or put it in the project's existing assistant instructions:
-
-> Read `gnosis/gnosis-info/index.md` and `start-here.md` in that pack. Follow
-> the pages relevant to my task. Check our `gnosis.toml` and cite our own
-> concepts when answering. Ask me about unresolved business decisions rather
-> than inferring policy from code.
-
-For a chat without repository access, attach the guide's Markdown files and
-only the project context you are authorized to share.
-
-## Write a pack
-
-In a publishing repository:
-
-```sh
-gnosis create bank-risk-default --owner "Credit Risk" -d "Retail default rules"
-gnosis new bank-risk-default rules/threshold --title "Retail default threshold" \
-  --body "Retail loans default after more than 90 days past due."
-gnosis ls
-gnosis show bank-risk-default rules/threshold
-gnosis lint
-```
-
-`new` adds a draft to the local pack and links it from `index.md`. It never
-overwrites a concept or edits an imported pack. Use `--type Observation` to
-record what a system **does**, rather than what a rule says it **should do**.
-Other types, including custom ones, work too. Edit the Markdown directly:
-
-```markdown
----
-type: Rule
-title: Retail default threshold
-status: draft
-x-gnosis-subject: loan
-x-gnosis-property: days-past-due
-x-gnosis-scope: retail
-x-gnosis-effective: "2026-01-01"
----
-# Retail default threshold
-
-Retail loans default after more than 90 days past due.
-
-## Boundary
-
-Exactly 90 days is not sufficient.
-```
-
-Commit the `gnosis/` directory and `gnosis.toml`. Each pack targets an
-[OKF 0.3 bundle](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md)
-with a free-text `x-gnosis-owner` in its root index. Names use lowercase
-Unicode words separated by hyphens. Links do not install other packs.
-The optional concept fields above give comparisons explicit context. Keep
-conditions, units, alternatives and exceptions together in a passage.
-
-`show` displays direct incoming and outgoing Markdown links, declared sources
-and replacements. On an import it also shows the pinned Git revision. A link,
-a source attribution and a similar passage are different kinds of evidence.
-
-### Require structure without changing OKF
-
-Optionally add this to the project's **one** `gnosis.toml`:
-
-```toml
-[schema.Rule]
-fields = ["title", "x-gnosis-scope"]
-sections = ["Boundary"]
-```
-
-`gnosis lint` now requires those nonempty fields and an exact heading for
-locally authored `Rule` concepts. Imports and standalone bundles don't inherit
-your schema. `stale_after` review reminders and `status: deprecated` with
-`superseded_by` are advisory. Being due for review is not evidence of being wrong.
-
-## Compare a draft
-
-```sh
-gnosis lint --candidate ./draft.md
-gnosis lint --candidate ./draft.md --replaces bank-risk-default/rules/threshold.md
-gnosis lint --candidate ./draft.md --output llm
-gnosis lint --overlap --pack bank-risk-default --output md
-```
-
-`lint` and `demo` accept `--output` (`-o`): `human` (default), `md` for
-Markdown, `json` (also `--json`) for the full versioned report, or `llm` for
-compact JSON evidence without the explanation and action templates. These
-are local renderers of the same Rust rules. No model generates the text.
-
-```text
-possible conflict  scope: ?  effective: ?
-  boundary: A >= 90 days  |  B > 90 days
-  A  Retail loans default after [at least 90 days].
-  B  Retail loans default after [more than 90 days].
-```
-
-Brackets mark the cue even without color. A is the candidate, B the retrieved
-passage; neither is a verdict. `?` means unknown. In machine output, `reasons`
-describe retrieval; `triggers` show the comparison cues. Cue `text_bytes`
-index the extracted passage `text`, **not** the Markdown file. Passage `bytes`
-index the original file. See the [report guide](gnosis/gnosis-info/reports.md).
-
-Use a typed Markdown file or an entire bundle for `--candidate`. For a single
-file, `--replaces PACK/PATH.md` resolves links at its proposed location and
-excludes that prior document, not matching text elsewhere. An in-place
-candidate excludes itself. Use `--overlap` to audit installed packs instead.
-Repeat `--pack NAME` to limit the search. Neither mode installs a draft.
-
-**Experimental, nonblocking advice.** Retrieval groups copies by wording and
-context. It uses heading-weighted BM25, exact matches and subject/property
-keys, with space for changed quantities and negations. It compares at most
-32 groups per passage and returns at most 128 findings. Sampling can miss a
-match. `coverage.truncated` signals cutoffs, not whether a claim is correct.
-Inspect the original passages before choosing to reference, revise or keep both.
-English and Bokmål cues cover some negations and single whole-number durations,
-not arbitrary SQL, compound constraints, translations or general paraphrases.
-
-Only these comparisons and guided draft checks open the search index. It
-contains local text, lives under the user cache (override with an absolute
-`GNOSIS_CACHE_DIR`), and is disposable. Each run reads current files and
-reindexes changed documents by content, even for same-size edits. Loading
-the index and discovering changes still cost time proportional to the workspace.
-If the encoded index exceeds 256 MiB it is used in memory without being cached.
-
-## Interview an expert
-
-Start with local evidence, **not** a rule inferred from code:
-
-```sh
-gnosis ingest bank-risk-default ../notes.txt ../legacy.sql -i
-gnosis ingest --resume ID --ask "Does this apply to business loans too?"
-gnosis ingest --resume ID -i
-```
-
-Each `-i` invocation answers one stage, then stops for the next participant.
-Use the ID printed at the start. Evidence is UTF-8 text, up to 16 MiB total.
-
-1. An expert separates intent from implementation and supplies a boundary
-   question and expected answer. Ask follow-ups with `--ask`.
-2. An author proposes one new concept. Blocking checks require a revision.
-   Three unsuccessful repair rounds stop the loop.
-3. An independent reader predicts the outcome without seeing the expected
-   answer. Use a fresh context and a different reviewer. The CLI checks
-   distinct names, not people's identities.
-4. The owner compares the answers and inspects the exact draft. Only
-   `gnosis ingest --resume ID --accept TOKEN` writes it into the local pack.
-   `--reject` or `--cancel` closes the session without applying it. Changes
-   to evidence, policy, pack contents or draft invalidate earlier decisions.
-   Nothing is committed, pushed or verified automatically.
-
-For an agent or editor, omit `-i` and use `--json`. Read `request_file`, edit
-the generated `reply_file` without changing its token, and submit with
-`gnosis ingest --resume ID --reply`. A draft's `fields` object can supply
-extra schema metadata. The CLI does not invoke an agent or execute evidence.
-**Private data:** requests, answers, drafts and evidence persist in the user's
-application state, outside the project (override with an absolute
-`GNOSIS_STATE_DIR`). Don't commit the handoff files or log JSON containing
-evidence. Only pass the current review request to the independent reader.
-
-## Install and update packs
-
-```sh
-gnosis add https://example.org/team/knowledge.git        # interactive selection
-gnosis add ../knowledge bank-risk-default --branch main # or select by name
-gnosis list
-gnosis sync --dry-run
-gnosis sync
-git diff
-gnosis remove bank-risk-default
-```
-
-Choose one of the two `add` forms. The default branch is used unless specified.
-Use a shared Git address for team projects: local paths are stored as absolute
-paths. If a repository imports a pack, installation follows its recorded
-origin to the latest revision of the tracked branch. No fallback to the
-intermediary's copy. A single `gnosis.toml` records sources and revisions.
-
-**Imports are replaceable snapshots.** Sync replaces imported files, including
-uncommitted edits and local additions, even if the origin hasn't changed.
-Removal deletes the named import. Neither command removes locally authored
-packs. Git cannot recover uncommitted edits overwritten by sync.
-Review upstream changes through the owner's Git workflow.
-
-Workspace writes stage in `.gnosis-stage/` and roll back on ordinary errors.
-If interrupted, commands refuse to infer ownership while that directory
-exists. First confirm no writer is active. Preserve the stage and working
-files, compare `old/`, `new/` and the staged manifests to the live files,
-and restore a consistent set of packs and manifest before moving the stage
-out of the project. Do not discard uncommitted backups. Recovery is manual. Pack
-transport supports regular, non-executable files up to 16 MiB each and 256 MiB
-per pack. Symlinks and submodules are not supported.
-
-## Inspect an existing bundle
-
-```sh
-gnosis lint ./bundle --json
-```
-
-No initialization or Git access is needed. `lint` checks Markdown encoding,
-YAML frontmatter, reserved files and local references. Untyped notes and
-unresolved links produce warnings. JSON locations use zero-based UTF-8 byte
-ranges with an exclusive end. Exit codes for lint: `0` no blocking findings
-(including limited searches), `1` structural or schema errors, `2` incomplete
-check or nothing to check. This is not a full conformance test. Plain lint
-does not score text. `list`, `show`, `lint` and `ingest` support `--json`.
-
-Without a path, `lint` checks each pack separately if `gnosis.toml` exists,
-otherwise the current directory as one bundle. `-C <directory>` selects the
-project root for any command. Old 0.3 workspace manifests are not migrated.
-
-## Components
-
-| Crate | Responsibility |
-| --- | --- |
-| `gnosis-core` | In-memory Markdown, profiles, lineage, retrieval and comparison. No filesystem, network or CLI. |
-| `gnosis-git` | Read-only branch snapshots and batched Git object reads. |
-| `gnosis-workspace` | Manifest, pack ownership, origin resolution, cache, snapshots and staged writes. |
-| `gnosis-ingest` | Optional, replayable interview and approval state machine. |
-| `gnosis-cli` | Terminal UI, private session files and JSON handoffs. Build with `--no-default-features` to omit ingestion. |
-
-```sh
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo build --locked -p gnosis-core --target wasm32-unknown-unknown
-cargo run --locked --release -p gnosis-core --example retrieval -- 10000
-```
-
-The retrieval harness measures synthetic in-memory workloads, not end-to-end
-CLI speed or production accuracy. Run it with `100000` or `1000000` on a
-machine with enough RAM. The **Preview** workflow builds native binaries and
-wheels on manual dispatch only. It does not publish packages.
+[Documentation](docs/usage.md) · [Guide for AI assistants](gnosis/gnosis-info/index.md) · [MIT license](LICENSE)

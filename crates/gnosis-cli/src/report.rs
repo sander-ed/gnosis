@@ -44,6 +44,8 @@ fn compact_passage(p: &Passage) -> Value {
 pub fn machine(format: Format, report: &DraftCheck, analysis: bool, outcome: &str, complete: bool) {
     let mut coverage = if analysis {
         json!(report.coverage)
+    } else if !report.coverage.packs.is_empty() {
+        json!({"documents":report.coverage.documents,"packs":report.coverage.packs})
     } else {
         json!({"documents": report.coverage.documents})
     };
@@ -164,6 +166,9 @@ pub fn markdown(value: &str) -> String {
 pub fn md(report: &DraftCheck, analysis: bool, outcome: &str) {
     let c = &report.coverage;
     println!("# Gnosis lint: {outcome}\n\nDocuments: {}", c.documents);
+    if !analysis && !c.packs.is_empty() {
+        println!("\nPacks: {}", markdown(&c.packs.join(", ")));
+    }
     if analysis {
         println!(
             "\nExperimental · packs: {} · comparisons: {} · findings: {}",

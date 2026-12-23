@@ -150,7 +150,29 @@ fn interrupted_manifest_swap_never_turns_an_import_into_a_local_pack() {
     fs::rename(backup, manifest).unwrap();
     fs::remove_dir(stage).unwrap();
     assert!(!ok(run(root, &["list"])).contains("  local"));
+    assert!(ok(run(root, &["recover"])).contains("No interrupted transaction"));
     assert_eq!(ok(run(root, &["sync"])), "Up to date.\n");
+}
+
+#[test]
+fn missing_import_is_not_silently_dropped_from_list_and_sync_restores_it() {
+    let source = repo();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    author(source.path(), "risk");
+    publish(source.path());
+    ok(run(root, &["add", source.path().to_str().unwrap(), "risk"]));
+    fs::rename(root.join("gnosis/risk"), root.join("moved")).unwrap();
+    let result = run(root, &["list", "--json"]);
+    assert_eq!(result.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(report["error"].as_str().unwrap().contains("gnosis sync"));
+    ok(run(root, &["sync"]));
+    assert!(ok(run(root, &["list"])).contains("risk"));
+    assert_eq!(
+        fs::read(root.join("gnosis/risk/index.md")).unwrap(),
+        fs::read(root.join("moved/index.md")).unwrap()
+    );
 }
 
 #[test]

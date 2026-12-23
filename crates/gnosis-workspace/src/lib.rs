@@ -16,9 +16,10 @@ use gnosis_git::{Snapshot, Store};
 
 pub use analysis::{Coverage, DraftCheck, Finding, analyze, apply_draft, check_draft};
 pub use author::{Page, add_concept, show};
-pub use lint::lint;
+pub use lint::{lint, lint_packs};
 pub use manifest::Source;
 use manifest::{Manifest, validate_name};
+pub use storage::recover;
 use storage::{Change, apply, read_pack};
 
 type Files = BTreeMap<String, Vec<u8>>;
@@ -92,9 +93,32 @@ pub fn create(root: &Path, name: &str, owner: &str, description: &str) -> Result
     )
 }
 
+fn selected_packs(
+    root: &Path,
+    manifest: &Manifest,
+    selected: &[String],
+) -> Result<BTreeSet<String>> {
+    let mut installed = directories(root)?;
+    for name in selected {
+        ensure!(installed.contains(name), "pack {name} not found");
+    }
+    if !selected.is_empty() {
+        installed.retain(|name| selected.contains(name));
+    }
+    for name in manifest.packs.keys() {
+        if selected.is_empty() || selected.contains(name) {
+            ensure!(
+                installed.contains(name),
+                "import {name} missing; run `gnosis sync`"
+            );
+        }
+    }
+    Ok(installed)
+}
+
 pub fn list(root: &Path) -> Result<Vec<Pack>> {
     let (manifest, _) = Manifest::read(root)?;
-    directories(root)?
+    selected_packs(root, &manifest, &[])?
         .into_iter()
         .map(|name| {
             let index = root.join("gnosis").join(&name).join("index.md");
@@ -105,7 +129,7 @@ pub fn list(root: &Path) -> Result<Vec<Pack>> {
                 meta.is_file() && meta.len() <= 16 * 1024 * 1024,
                 "invalid index for {name}"
             );
-            let info = inspect_index(&fs::read(index)?)
+            let info = inspect_index(&lint::read_markdown(&index)?)
                 .with_context(|| format!("invalid index for {name}"))?;
             Ok(Pack {
                 source: manifest.origin(&name).cloned(),

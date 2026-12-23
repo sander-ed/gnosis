@@ -9,9 +9,8 @@ use serde::Serialize;
 
 use super::author::Addition;
 use super::cache::{self, Cache};
-use super::{Files, Manifest, directories, lint};
+use super::{Files, Manifest, lint, selected_packs};
 
-const SHORTLIST: usize = 32;
 const MAX_FINDINGS: usize = 128;
 
 #[derive(Serialize)]
@@ -76,7 +75,7 @@ fn candidate_files(root: &Path) -> Result<Files> {
         .into_iter()
         .map(|path| {
             let bytes = if path.ends_with(".md") {
-                fs::read(root.join(&path))?
+                lint::read_markdown(&root.join(&path))?
             } else {
                 vec![]
             };
@@ -92,21 +91,7 @@ fn catalog(
     report: &mut DraftCheck,
 ) -> Result<(search::Index, Manifest, blake3::Hasher)> {
     let (manifest, raw) = Manifest::read(root)?;
-    let mut packs = directories(root)?;
-    if !selected.is_empty() {
-        for name in selected {
-            ensure!(packs.contains(name), "pack {name} not found");
-        }
-        packs.retain(|name| selected.contains(name));
-    }
-    for name in manifest.packs.keys() {
-        if selected.is_empty() || selected.contains(name) {
-            ensure!(
-                packs.contains(name),
-                "import {name} missing; run `gnosis sync`"
-            );
-        }
-    }
+    let packs = selected_packs(root, &manifest, selected)?;
     ensure!(
         !packs.is_empty(),
         "no packs to compare; start with `gnosis create`"
@@ -122,48 +107,49 @@ fn catalog(
     let today = lint::today();
     let scans = lint::per_pack(&packs, |name| {
         let mut pack_hash = blake3::Hasher::new();
-        let mut diagnostics = vec![];
         let mut documents = vec![];
         let dir = root.join("gnosis").join(name);
         let paths = lint::paths(&dir)?;
         let prefix = format!("gnosis/{name}/");
         hash_part(&mut pack_hash, prefix.as_bytes());
-        ensure!(paths.contains("index.md"), "missing {prefix}index.md");
-        if audit {
-            let plain = profile::Profile::default();
-            let schema = if manifest.origin(name).is_none() {
-                &manifest.schema
-            } else {
-                &plain
-            };
-            let (_, findings) = lint::bundle(&dir, schema, &today)?;
-            for mut d in findings {
-                d.path.insert_str(0, &prefix);
-                diagnostics.push(d);
-            }
-        }
-        for path in paths {
-            let id = format!("{prefix}{path}");
-            hash_part(&mut pack_hash, id.as_bytes());
-            if !path.ends_with(".md") {
-                let mut asset = blake3::Hasher::new();
-                asset.update_reader(fs::File::open(dir.join(&path))?)?;
-                hash_part(&mut pack_hash, asset.finalize().as_bytes());
-                continue;
-            }
-            let bytes = fs::read(dir.join(&path))?;
-            let digest = *blake3::hash(&bytes).as_bytes();
-            hash_part(&mut pack_hash, &digest);
-            let units = if data.documents.get(&id) != Some(&digest) {
-                match passage::extract(&id, &bytes) {
-                    Ok(units) => Some(units),
-                    Err(_) if audit => continue,
-                    Err(d) => return Err(anyhow!("{}: {}", d.path, d.message)),
-                }
-            } else {
-                None
-            };
-            documents.push((id, digest, units));
+        let plain = profile::Profile::default();
+        let schema = if manifest.origin(name).is_none() {
+            &manifest.schema
+        } else {
+            &plain
+        };
+        let (_, mut diagnostics) = lint::scan(
+            &dir,
+            &paths,
+            audit.then_some(schema),
+            &today,
+            true,
+            |path, bytes| {
+                let id = format!("{prefix}{path}");
+                hash_part(&mut pack_hash, id.as_bytes());
+                let Some(bytes) = bytes else {
+                    let mut asset = blake3::Hasher::new();
+                    asset.update_reader(fs::File::open(dir.join(path))?)?;
+                    hash_part(&mut pack_hash, asset.finalize().as_bytes());
+                    return Ok(());
+                };
+                let digest = *blake3::hash(bytes).as_bytes();
+                hash_part(&mut pack_hash, &digest);
+                let units = if data.documents.get(&id) != Some(&digest) {
+                    match passage::extract(&id, bytes) {
+                        Ok(units) => Some(units),
+                        Err(_) if audit => return Ok(()),
+                        Err(d) => return Err(anyhow!("{}: {}", d.path, d.message)),
+                    }
+                } else {
+                    None
+                };
+                documents.push((id, digest, units));
+                Ok(())
+            },
+        )?;
+        for d in &mut diagnostics {
+            d.path.insert_str(0, &prefix);
         }
         Ok((pack_hash.finalize(), diagnostics, documents))
     })?;
@@ -205,7 +191,7 @@ fn compare_all<'a>(
     let mut shown = BTreeSet::new();
     for draft in drafts {
         report.coverage.queries += 1;
-        let result = index.query(draft, SHORTLIST);
+        let result = index.query(draft, search::CANDIDATE_LIMIT);
         report.coverage.postings_visited += result.postings_visited;
         report.truncated |= result.truncated;
         for hit in result.hits {
@@ -283,7 +269,11 @@ fn inspect_single(
             target.ends_with(".md") && names.contains(target),
             "unknown prior document {old}"
         );
-        (names, Some(fs::read(dir.join("index.md"))?), target)
+        (
+            names,
+            Some(lint::read_markdown(&dir.join("index.md"))?),
+            target,
+        )
     } else {
         (
             BTreeSet::new(),
@@ -341,7 +331,7 @@ pub fn analyze(
                 "expected a .md file or a bundle directory"
             );
             (
-                Files::from([(name.into(), fs::read(&input)?)]),
+                Files::from([(name.into(), lint::read_markdown(&input)?)]),
                 String::new(),
             )
         };
