@@ -1,4 +1,4 @@
-# Gnosis 0.4.1 user and contributor guide
+# Gnosis 0.4.2 user and contributor guide
 
 Keep business rules in readable Markdown, distribute them with Git, and
 check a draft before it changes what your team reads. Gnosis can show where
@@ -9,17 +9,12 @@ two passages differ. A business expert decides what should happen.
 The package is `gnosis-pack`. The executable is `gnosis`. The `gnosis`
 package on PyPI is unrelated.
 
-Install the published package on an Apple Silicon Mac:
+From 0.4.2, `uv` automatically selects a wheel for Linux (glibc 2.28+)
+or macOS (11+) on x86-64 or ARM64. Alpine/musl and 32-bit systems are not
+supported. Use Python 3.9 or newer.
 
 ```sh
 uv add --dev gnosis-pack
-uv run gnosis demo
-```
-
-While PyPI publication is pending, install the release wheel directly:
-
-```sh
-uv add --dev https://github.com/sander-ed/gnosis/releases/download/v0.4.1/gnosis_pack-0.4.1-py3-none-macosx_11_0_arm64.whl
 uv run gnosis demo
 ```
 
@@ -388,8 +383,8 @@ tests verify the evaluator, not product accuracy.
 
 ### Test on macOS
 
-[CI](../.github/workflows/preview.yml) runs tests on Ubuntu only. It does
-not build or distribute Linux packages. On an Apple Silicon Mac, run:
+[CI](../.github/workflows/preview.yml) runs the full test suite on Ubuntu.
+For a local Apple Silicon build, run:
 
 ```sh
 cargo test --workspace --all-targets --locked
@@ -410,9 +405,10 @@ reviewers and restrict deployments to release tags. Configure a
 for `gnosis-pack` with owner `sander-ed`, repository `gnosis`, workflow
 `preview.yml` and environment `pypi`. This does not reserve the name.
 
-Use a new tag matching `v` plus the Cargo workspace version. Build and test
-that revision locally, then attach the Apple Silicon wheel and `SHA256SUMS`
-to a draft GitHub Release. Publishing the stable release starts Linux CI.
-Review the assets before approving the `pypi` deployment. Only the matching
-macOS ARM64 wheel is downloaded, checksum-verified and published. Tags alone,
-drafts, prereleases and manual CI runs do not publish to PyPI.
+Use a new tag matching `v` plus the Cargo workspace version. Publishing a
+stable GitHub release starts Linux CI, then native Linux and macOS jobs on
+both architectures. Each job verifies the wheel with `uv add` and `uv tool
+install`. Review all four artifacts before approving the `pypi` deployment.
+The publisher verifies the checksums and uploads the four wheels together.
+Manual workflow runs exercise packaging without publishing. Tags alone,
+drafts and prereleases do not publish.

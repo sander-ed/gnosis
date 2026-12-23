@@ -8,9 +8,9 @@ repository and review updates in another with `git diff`.
 
 ## Installation
 
-The preview wheel targets Apple Silicon Macs. [uv](https://docs.astral.sh/uv/)
-installs it without a Rust toolchain or repository checkout. Linux is tested
-in CI but has no distribution yet.
+[uv](https://docs.astral.sh/uv/) selects the native `gnosis-pack` wheel for
+Linux (glibc 2.28+) or macOS (11+), on ARM64 or x86-64. No Rust toolchain
+or repository checkout is needed.
 
 Add Gnosis to a project:
 
@@ -26,7 +26,6 @@ uv tool install gnosis-pack
 gnosis demo
 ```
 
-If the PyPI upload is pending, [install the release wheel](docs/usage.md#install-with-uv).
 The demo compares two versions of a rule in a temporary workspace.
 It runs offline without a model.
 
