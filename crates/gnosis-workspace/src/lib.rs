@@ -1,16 +1,17 @@
 //! Native workspace operations. Knowledge is always materialized as plain files.
+mod lint;
 mod manifest;
 mod storage;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use gnosis_core::{Diagnostic, PackInfo, Severity, inspect_index, render_index};
+use gnosis_core::{PackInfo, Severity, inspect_index, render_index};
 use gnosis_git::{Snapshot, Store};
-use unicode_normalization::UnicodeNormalization;
 
+pub use lint::lint;
 pub use manifest::Source;
 use manifest::{Manifest, validate_name};
 use storage::{Change, apply, read_pack};
@@ -23,16 +24,16 @@ pub struct Pack {
     pub source: Option<Source>,
 }
 
-fn directories(root: &Path) -> Result<Vec<String>> {
+fn directories(root: &Path) -> Result<BTreeSet<String>> {
     let packs = root.join("gnosis");
     if !packs.try_exists()? {
-        return Ok(vec![]);
+        return Ok(BTreeSet::new());
     }
     ensure!(
         packs.symlink_metadata()?.is_dir(),
         "gnosis must be a regular directory"
     );
-    let mut names = vec![];
+    let mut names = BTreeSet::new();
     for entry in fs::read_dir(packs)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -47,18 +48,15 @@ fn directories(root: &Path) -> Result<Vec<String>> {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("non-UTF-8 pack name"))?;
             validate_name(&name)?;
-            names.push(name);
+            names.insert(name);
         }
     }
-    names.sort();
     Ok(names)
 }
 
-fn check_destination(root: &Path, name: &str) -> Result<()> {
+fn check_destination(root: &Path, installed: &BTreeSet<String>, name: &str) -> Result<()> {
     validate_name(name)?;
-    for existing in directories(root)? {
-        ensure!(existing.nfc().ne(name.nfc()), "pack {name} already exists");
-    }
+    ensure!(!installed.contains(name), "pack {name} already exists");
     ensure!(
         !root.join("gnosis").join(name).try_exists()?,
         "destination already exists for {name}"
@@ -68,7 +66,7 @@ fn check_destination(root: &Path, name: &str) -> Result<()> {
 
 pub fn create(root: &Path, name: &str, owner: &str, description: &str) -> Result<()> {
     let (manifest, before) = Manifest::read(root)?;
-    check_destination(root, name)?;
+    check_destination(root, &directories(root)?, name)?;
     ensure!(
         !manifest.packs.contains_key(name),
         "{name} is an import; run gnosis sync"
@@ -78,7 +76,7 @@ pub fn create(root: &Path, name: &str, owner: &str, description: &str) -> Result
     apply(
         root,
         before.as_deref(),
-        before.as_deref().unwrap_or_default(),
+        before.as_deref().unwrap_or(b"[sources]\n\n[packs]\n"),
         vec![Change {
             name: name.into(),
             before: None,
@@ -111,24 +109,43 @@ pub fn list(root: &Path) -> Result<Vec<Pack>> {
         .collect()
 }
 
-fn remote_manifest(snapshot: &Snapshot) -> Result<Manifest> {
-    Ok(snapshot
-        .manifest()?
-        .as_deref()
-        .map(Manifest::parse)
-        .transpose()?
-        .unwrap_or_default())
+#[derive(Default)]
+struct Sources {
+    git: Store,
+    manifests: BTreeMap<Source, Manifest>,
 }
 
-fn resolve(store: &mut Store, name: &str, mut source: Source) -> Result<(Source, String, Files)> {
+impl Sources {
+    fn open(&mut self, git: &str, branch: Option<&str>) -> Result<(&Snapshot, &Manifest)> {
+        let repo = self.git.fetch(git, branch)?;
+        let origin = Source {
+            git: git.into(),
+            branch: repo.branch.clone(),
+        };
+        let manifest = match self.manifests.entry(origin) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let manifest = repo
+                    .manifest()?
+                    .as_deref()
+                    .map(Manifest::parse)
+                    .transpose()?
+                    .unwrap_or_default();
+                entry.insert(manifest)
+            }
+        };
+        Ok((repo, manifest))
+    }
+}
+
+fn resolve(store: &mut Sources, name: &str, mut source: Source) -> Result<(Source, String, Files)> {
     let mut visited = BTreeSet::new();
     loop {
         ensure!(visited.insert(source.clone()), "origin cycle for {name}");
         ensure!(visited.len() <= 16, "too many origin redirects for {name}");
-        let repo = store
-            .fetch(&source.git, Some(&source.branch))
+        let (repo, manifest) = store
+            .open(&source.git, Some(&source.branch))
             .with_context(|| format!("cannot access origin {} for {name}", source.git))?;
-        let manifest = remote_manifest(repo)?;
         if let Some(next) = manifest.origin(name) {
             ensure!(
                 Path::new(&source.git).is_absolute() || !Path::new(&next.git).is_absolute(),
@@ -140,7 +157,7 @@ fn resolve(store: &mut Store, name: &str, mut source: Source) -> Result<(Source,
         let files = repo.pack(name)?;
         inspect_index(files.get("index.md").context("pack has no root index.md")?)
             .with_context(|| format!("invalid owner or metadata for {name}"))?;
-        if let Some(error) = lint_files(&files)
+        if let Some(error) = lint::check(&files)
             .into_iter()
             .find(|d| d.severity == Severity::Error)
         {
@@ -168,37 +185,35 @@ pub fn add(
     } else {
         repository.to_owned()
     };
-    let mut store = Store::default();
-    let repo = store.fetch(&git, branch)?;
+    let mut store = Sources::default();
+    let (repo, remote) = store.open(&git, branch)?;
     let source = Source {
         git,
         branch: repo.branch.clone(),
     };
-    let remote = remote_manifest(repo)?;
     let mut offers = Vec::new();
-    for name in repo.names()? {
+    for (name, index) in repo.indexes()? {
         validate_name(&name)?;
-        let info = inspect_index(&repo.index(&name)?)
-            .with_context(|| format!("invalid index for {name}"))?;
+        let info = inspect_index(&index).with_context(|| format!("invalid index for {name}"))?;
         offers.push(Pack {
             source: Some(remote.origin(&name).unwrap_or(&source).clone()),
             name,
             info,
         });
     }
-    offers.sort_by(|a, b| a.name.cmp(&b.name));
     ensure!(!offers.is_empty(), "no packs in this repository");
     let selected = select(&offers)?;
     if selected.is_empty() {
         return Ok(selected);
     }
+    let installed = directories(root)?;
     let mut changes = vec![];
     for name in &selected {
         ensure!(
             offers.iter().any(|offer| &offer.name == name),
             "unknown pack {name}"
         );
-        check_destination(root, name)?;
+        check_destination(root, &installed, name)?;
         ensure!(
             !manifest.packs.contains_key(name),
             "already tracking {name}; run gnosis sync"
@@ -222,7 +237,7 @@ pub fn add(
 
 pub fn sync(root: &Path) -> Result<Vec<String>> {
     let (mut manifest, before) = Manifest::read(root)?;
-    let mut store = Store::default();
+    let mut store = Sources::default();
     let mut changes = vec![];
     let mut updated = vec![];
     let installed = directories(root)?;
@@ -271,7 +286,7 @@ pub fn remove(root: &Path, name: &str) -> Result<()> {
         manifest.sources.remove(&pin.source);
     }
     let mut changes = vec![];
-    if directories(root)?.iter().any(|n| n == name) {
+    if directories(root)?.contains(name) {
         changes.push(Change {
             name: name.into(),
             before: Some(read_pack(&root.join("gnosis").join(name))?),
@@ -284,43 +299,4 @@ pub fn remove(root: &Path, name: &str) -> Result<()> {
         toml::to_string(&manifest)?.as_bytes(),
         changes,
     )
-}
-
-fn lint_files(files: &Files) -> Vec<Diagnostic> {
-    let mut paths = BTreeSet::new();
-    for path in files.keys() {
-        paths.insert(path.as_str());
-        for (i, _) in path.match_indices('/') {
-            paths.insert(&path[..i]);
-        }
-    }
-    let markdown = files
-        .iter()
-        .filter(|(p, _)| p.ends_with(".md"))
-        .map(|(p, b)| (p.as_str(), b.as_slice()));
-    gnosis_core::lint(files.get("index.md").map(Vec::as_slice), markdown, |p| {
-        p.is_empty() || paths.contains(p)
-    })
-}
-
-pub fn lint(root: &Path, path: Option<PathBuf>) -> Result<(usize, Vec<Diagnostic>)> {
-    let bundles = match path {
-        Some(path) => vec![(root.join(path), String::new())],
-        None if root.join("gnosis.toml").try_exists()? => directories(root)?
-            .into_iter()
-            .map(|name| (root.join("gnosis").join(&name), format!("gnosis/{name}/")))
-            .collect(),
-        None => vec![(root.to_owned(), String::new())],
-    };
-    let mut diagnostics = vec![];
-    let mut count = 0;
-    for (dir, prefix) in bundles {
-        let files = read_pack(&dir)?;
-        count += files.keys().filter(|p| p.ends_with(".md")).count();
-        for mut d in lint_files(&files) {
-            d.path.insert_str(0, &prefix);
-            diagnostics.push(d);
-        }
-    }
-    Ok((count, diagnostics))
 }

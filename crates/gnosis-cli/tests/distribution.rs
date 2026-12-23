@@ -147,8 +147,49 @@ fn no_partial_install_if_a_selection_is_invalid_or_ambiguous() {
 }
 
 #[test]
+fn never_falls_back_to_a_mirrored_copy_when_origin_is_missing() {
+    let origin = repo();
+    let mirror = repo();
+    let destination = tempdir().unwrap();
+    author(origin.path(), "risk");
+    publish(origin.path());
+    ok(run(
+        mirror.path(),
+        &["add", origin.path().to_str().unwrap(), "risk"],
+    ));
+    publish(mirror.path());
+    drop(origin);
+    let result = run(
+        destination.path(),
+        &["add", mirror.path().to_str().unwrap(), "risk"],
+    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("cannot access origin"));
+    assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn invalid_upstream_pack_prevents_the_entire_sync() {
+    let source = repo();
+    let root = tempdir().unwrap();
+    author(source.path(), "alpha");
+    author(source.path(), "beta");
+    publish(source.path());
+    ok(run(
+        root.path(),
+        &["add", source.path().to_str().unwrap(), "alpha", "beta"],
+    ));
+    let before = fs::read(root.path().join("gnosis.toml")).unwrap();
+    fs::write(source.path().join("gnosis/alpha/new.md"), rule(120)).unwrap();
+    fs::write(source.path().join("gnosis/beta/bad.md"), "---\ntype: [").unwrap();
+    publish(source.path());
+    assert!(!run(root.path(), &["sync"]).status.success());
+    assert!(!root.path().join("gnosis/alpha/new.md").exists());
+    assert_eq!(fs::read(root.path().join("gnosis.toml")).unwrap(), before);
+}
+
+#[test]
 fn lint_standalone_markdown_without_writing_or_fetching() {
-    let dir = tempdir().unwrap();
+    let dir = repo();
     let root = dir.path();
     fs::write(
         root.join("lån.md"),
@@ -159,7 +200,7 @@ fn lint_standalone_markdown_without_writing_or_fetching() {
         serde_json::from_str(&ok(run(root, &["lint", "--json"]))).unwrap();
     assert_eq!(report["diagnostics"][0]["code"], "okf.unresolved-link");
     assert_eq!(report["coverage"]["documents"], 1);
-    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
     fs::write(root.join("lån.md"), "---\ntype: [").unwrap();
     assert_eq!(run(root, &["lint"]).status.code(), Some(1));
     assert_eq!(run(root, &["lint", "missing"]).status.code(), Some(2));

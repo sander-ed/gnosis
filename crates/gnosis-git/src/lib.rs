@@ -66,11 +66,14 @@ pub fn validate_branch(branch: &str) -> Result<()> {
     ensure!(
         !branch.starts_with('-')
             && !matches!(branch, "HEAD" | "@")
-            && git()
-                .args(["check-ref-format", &format!("refs/heads/{branch}")])
-                .status()
-                .context("could not validate Git branch")?
-                .success(),
+            && !branch.ends_with('.')
+            && !branch.contains("..")
+            && !branch.contains("@{")
+            && !branch.contains([' ', '~', '^', ':', '?', '*', '[', '\\'])
+            && !branch.bytes().any(|b| b.is_ascii_control())
+            && branch.split('/').all(|part| {
+                !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock")
+            }),
         "invalid Git branch: {branch:?}"
     );
     Ok(())
@@ -144,14 +147,17 @@ impl Snapshot {
 
         let local = |args: &[&str], limit| {
             output(
-                git().current_dir(directory.path()).arg("--git-dir=.").args(args),
+                git()
+                    .current_dir(directory.path())
+                    .arg("--git-dir=.")
+                    .args(args),
                 limit,
             )
         };
         let head =
             local(&["symbolic-ref", "HEAD"], 4096).context("expected a Git branch, not a tag")?;
         let actual = head
-            .trim_end()
+            .trim_end_matches(['\r', '\n'])
             .strip_prefix("refs/heads/")
             .context("expected a Git branch")?;
         ensure!(
@@ -195,25 +201,12 @@ impl Snapshot {
             .transpose()
     }
 
-    pub fn names(&self) -> Result<Vec<String>> {
-        self.entries
-            .iter()
-            .filter_map(|(path, entry)| {
-                let name = path.strip_prefix("gnosis/")?.strip_suffix("/index.md")?;
-                (!name.contains('/') && entry.mode == "100644 blob")
-                    .then(|| validate_component(name).map(|()| name.to_owned()))
-            })
-            .collect()
-    }
-
-    pub fn index(&self, name: &str) -> Result<Vec<u8>> {
-        validate_component(name)?;
-        let path = format!("gnosis/{name}/index.md");
-        let entry = self
-            .entries
-            .get(&path)
-            .with_context(|| format!("missing {path}"))?;
-        self.file(&path, entry)
+    pub fn indexes(&self) -> Result<BTreeMap<String, Vec<u8>>> {
+        let indexes = self.entries.iter().filter_map(|(path, entry)| {
+            let name = path.strip_prefix("gnosis/")?.strip_suffix("/index.md")?;
+            (!name.contains('/') && !name.starts_with('.')).then_some((name, entry))
+        });
+        self.blobs(indexes)
     }
 
     pub fn pack(&self, name: &str) -> Result<BTreeMap<String, Vec<u8>>> {
@@ -247,7 +240,11 @@ impl Snapshot {
         let mut command = git();
         command
             .current_dir(self.directory.path())
-            .args(["--git-dir=.", "cat-file", "--batch=%(objecttype) %(objectsize)"])
+            .args([
+                "--git-dir=.",
+                "cat-file",
+                "--batch=%(objecttype) %(objectsize)",
+            ])
             .stdin(Stdio::piped());
         run(&mut command, |child| {
             let mut input = child.stdin.take().unwrap();
@@ -278,7 +275,7 @@ impl Snapshot {
                 output.read_exact(&mut bytes)?;
                 let mut end = [0];
                 output.read_exact(&mut end)?;
-                ensure!(end == [b'\n'], "invalid Git blob terminator");
+                ensure!(end[0] == b'\n', "invalid Git blob terminator");
                 pack.insert(path.to_owned(), bytes);
             }
             Ok(pack)
@@ -366,4 +363,49 @@ fn run<T>(command: &mut Command, read: impl FnOnce(&mut Child) -> Result<T>) -> 
         String::from_utf8_lossy(&errors).trim()
     );
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_git_transports_but_not_helpers_or_http_credentials() {
+        for url in [
+            "https://example.org/team/repo",
+            "ssh://git@example.org:2222/team/repo.git",
+            "git@example.org:team/repo.git",
+        ] {
+            assert!(validate_repository(url).is_ok(), "{url}");
+        }
+        for url in [
+            "ext::command",
+            "https::other",
+            "file:///somewhere",
+            "https://user:pass@example.org/repo",
+            "http://user@example.org/repo",
+            "-option:repo",
+            "git@-option:repo",
+            "../relative",
+        ] {
+            assert!(validate_repository(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn validates_branch_components_and_ref_syntax_offline() {
+        assert!(validate_branch("feature/v1.2").is_ok());
+        for branch in [
+            "", "-x", "HEAD", "a//b", "a/.b", "a.lock/b", "a..b", "a.", "a@{1}", "x:y", "a\nb",
+        ] {
+            assert!(validate_branch(branch).is_err(), "{branch:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_paths_that_can_escape_or_write_git_metadata() {
+        for name in ["", ".", "..", "a/b", "a\\b", ".GiT", ".git.", "GIT~1", "C:"] {
+            assert!(validate_component(name).is_err(), "{name}");
+        }
+    }
 }

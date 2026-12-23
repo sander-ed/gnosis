@@ -31,25 +31,39 @@ fn directory(path: &Path) -> Result<bool> {
     let Some(meta) = metadata(path)? else {
         return Ok(false);
     };
-    ensure!(meta.is_dir(), "expected a directory, not a symlink or file: {}", path.display());
+    ensure!(
+        meta.is_dir(),
+        "expected a directory, not a symlink or file: {}",
+        path.display()
+    );
     Ok(true)
 }
 
 fn key(name: &str) -> String {
-    name.trim_end_matches([' ', '.']).nfc().flat_map(char::to_uppercase).collect()
+    name.trim_end_matches([' ', '.'])
+        .nfc()
+        .flat_map(char::to_uppercase)
+        .collect()
 }
 
 fn component(name: &str) -> Result<()> {
-    let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
     ensure!(
         !name.is_empty()
             && !name.ends_with([' ', '.'])
             && !name.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
             && !name.chars().any(char::is_control)
             && !name.eq_ignore_ascii_case(".git")
+            && !name.eq_ignore_ascii_case("git~1")
             && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            && !(matches!(stem.get(..3), Some("COM" | "LPT"))
-                && matches!(stem.get(3..), Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))),
+            && !matches!(
+                stem.as_bytes(),
+                [b'C', b'O', b'M', b'1'..=b'9'] | [b'L', b'P', b'T', b'1'..=b'9']
+            ),
         "unsafe path component {name:?}"
     );
     Ok(())
@@ -60,12 +74,26 @@ fn read_file(path: &Path, meta: &Metadata, limit: usize) -> Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        ensure!(meta.permissions().mode() & 0o111 == 0, "executable file: {}", path.display());
+        ensure!(
+            meta.permissions().mode() & 0o111 == 0,
+            "executable file: {}",
+            path.display()
+        );
     }
-    ensure!(meta.len() <= limit as u64, "size limit exceeded: {}", path.display());
+    ensure!(
+        meta.len() <= limit as u64,
+        "size limit exceeded: {}",
+        path.display()
+    );
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    File::open(path)?.take(meta.len() + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 == meta.len(), "file changed: {}", path.display());
+    File::open(path)?
+        .take(meta.len() + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 == meta.len(),
+        "file changed: {}",
+        path.display()
+    );
     Ok(bytes)
 }
 
@@ -78,7 +106,10 @@ pub(crate) fn read_pack(dir: &Path) -> Result<Files> {
         let mut names = BTreeSet::new();
         for entry in fs::read_dir(&folder)? {
             let entry = entry?;
-            let name = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("non-UTF-8 path in {}", folder.display()))?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF-8 path in {}", folder.display()))?;
             component(&name)?;
             ensure!(names.insert(key(&name)), "ambiguous path: {prefix}{name}");
             let path = entry.path();
@@ -92,7 +123,11 @@ pub(crate) fn read_pack(dir: &Path) -> Result<Files> {
             }
         }
         // A file-only snapshot cannot preserve an empty nested directory.
-        ensure!(prefix.is_empty() || !names.is_empty(), "empty directory: {}", folder.display());
+        ensure!(
+            prefix.is_empty() || !names.is_empty(),
+            "empty directory: {}",
+            folder.display()
+        );
     }
     Ok(files)
 }
@@ -101,14 +136,20 @@ fn validate(files: &Files) -> Result<()> {
     let mut paths = BTreeMap::new();
     let mut remaining = PACK_LIMIT;
     for (path, bytes) in files {
-        ensure!(bytes.len() <= FILE_LIMIT.min(remaining), "size limit exceeded: {path}");
+        ensure!(
+            bytes.len() <= FILE_LIMIT.min(remaining),
+            "size limit exceeded: {path}"
+        );
         remaining -= bytes.len();
         for name in path.split('/') {
             component(name)?;
         }
         for end in path.match_indices('/').map(|(i, _)| i).chain([path.len()]) {
             let prefix = &path[..end];
-            ensure!(end == path.len() || !files.contains_key(prefix), "file blocks directory: {prefix}");
+            ensure!(
+                end == path.len() || !files.contains_key(prefix),
+                "file blocks directory: {prefix}"
+            );
             if let Some(other) = paths.insert(key(prefix), prefix) {
                 ensure!(other == prefix, "ambiguous paths: {prefix} and {other}");
             }
@@ -129,14 +170,29 @@ fn check_names(dir: &Path, targets: &BTreeMap<String, &str>) -> Result<()> {
 }
 
 fn check_manifest(path: &Path, expected: Option<&[u8]>) -> Result<()> {
-    let actual = metadata(path)?.map(|meta| read_file(path, &meta, FILE_LIMIT)).transpose()?;
-    ensure!(actual.as_deref() == expected, "gnosis.toml changed; retry the operation");
+    let actual = metadata(path)?
+        .map(|meta| read_file(path, &meta, FILE_LIMIT))
+        .transpose()?;
+    ensure!(
+        actual.as_deref() == expected,
+        "gnosis.toml changed; retry the operation"
+    );
     Ok(())
 }
 
 fn check_pack(path: &Path, expected: Option<&Files>) -> Result<()> {
-    let actual = directory(path)?.then(|| read_pack(path)).transpose()?;
-    ensure!(actual.as_ref() == expected, "pack changed or destination occupied: {}", path.display());
+    match expected {
+        Some(files) => ensure!(
+            &read_pack(path)? == files,
+            "pack changed: {}",
+            path.display()
+        ),
+        None => ensure!(
+            metadata(path)?.is_none(),
+            "destination occupied: {}",
+            path.display()
+        ),
+    }
     Ok(())
 }
 
@@ -151,8 +207,13 @@ fn stage_pack(dir: &Path, files: &Files) -> Result<()> {
 }
 
 fn move_to(from: &Path, to: &Path) -> Result<()> {
-    ensure!(metadata(to)?.is_none(), "destination occupied: {}", to.display());
-    fs::rename(from, to).with_context(|| format!("cannot move {} to {}", from.display(), to.display()))
+    ensure!(
+        metadata(to)?.is_none(),
+        "destination occupied: {}",
+        to.display()
+    );
+    fs::rename(from, to)
+        .with_context(|| format!("cannot move {} to {}", from.display(), to.display()))
 }
 
 struct Undo<'a> {
@@ -162,16 +223,19 @@ struct Undo<'a> {
 }
 
 fn rollback(undo: Vec<Undo<'_>>, created: bool, packs: &Path) -> Result<()> {
+    let mut result = Ok(());
     for step in undo.into_iter().rev() {
-        if step.installed.is_some() {
-            check_pack(&step.from, step.installed)?;
+        let restored = match step.installed {
+            Some(files) => check_pack(&step.from, Some(files)),
+            None => Ok(()),
         }
-        move_to(&step.from, &step.to)?;
+        .and_then(|()| move_to(&step.from, &step.to));
+        result = result.and(restored);
     }
-    if created {
+    if created && result.is_ok() {
         fs::remove_dir(packs)?;
     }
-    Ok(())
+    result
 }
 
 pub(crate) fn apply(
@@ -184,11 +248,20 @@ pub(crate) fn apply(
     let packs = root.join("gnosis");
     let manifest = root.join(MANIFEST);
     let manifest_changed = manifest_before != Some(manifest_after);
-    ensure!(manifest_after.len() <= FILE_LIMIT, "gnosis.toml exceeds 16 MiB");
+    ensure!(
+        manifest_after.len() <= FILE_LIMIT,
+        "gnosis.toml exceeds 16 MiB"
+    );
     let mut targets = BTreeMap::new();
     for change in &changes {
         component(&change.name)?;
-        ensure!(targets.insert(key(&change.name), change.name.as_str()).is_none(), "duplicate destination: {}", change.name);
+        ensure!(
+            targets
+                .insert(key(&change.name), change.name.as_str())
+                .is_none(),
+            "duplicate destination: {}",
+            change.name
+        );
         if let Some(files) = &change.after {
             validate(files)?;
         }
@@ -196,7 +269,14 @@ pub(crate) fn apply(
 
     let check = || -> Result<bool> {
         ensure!(directory(root)?, "workspace not found: {}", root.display());
-        check_names(root, &BTreeMap::from([(key("gnosis"), "gnosis"), (key(MANIFEST), MANIFEST), (key(STAGE), STAGE)]))?;
+        check_names(
+            root,
+            &BTreeMap::from([
+                (key("gnosis"), "gnosis"),
+                (key(MANIFEST), MANIFEST),
+                (key(STAGE), STAGE),
+            ]),
+        )?;
         check_manifest(&manifest, manifest_before)?;
         let exists = directory(&packs)?;
         if exists {
@@ -207,9 +287,12 @@ pub(crate) fn apply(
         }
         Ok(exists)
     };
-    let busy = || format!("operation in progress or interrupted; inspect {} before retrying", stage.display());
     ensure!(directory(root)?, "workspace not found: {}", root.display());
-    ensure!(metadata(&stage)?.is_none(), "{}", busy());
+    ensure!(
+        metadata(&stage)?.is_none(),
+        "operation in progress or interrupted; inspect {} before retrying",
+        stage.display()
+    );
     check()?;
     if !manifest_changed && changes.iter().all(|c| c.before == c.after) {
         return Ok(());
@@ -223,16 +306,19 @@ pub(crate) fn apply(
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(&stage).with_context(busy)?;
+    builder
+        .create(&stage)
+        .with_context(|| format!("cannot acquire transaction lock: {}", stage.display()))?;
     let old = stage.join("old");
     let new = stage.join("new");
+    let next_manifest = stage.join("new-gnosis.toml");
     let mut undo = Vec::new();
     let mut created = false;
     let result = (|| -> Result<()> {
         fs::create_dir(&new)?;
         fs::create_dir(&old)?;
         if manifest_changed {
-            File::create_new(new.join(MANIFEST))?.write_all(manifest_after)?;
+            File::create_new(&next_manifest)?.write_all(manifest_after)?;
         }
         for change in changes.iter().filter(|c| c.before != c.after) {
             if let Some(files) = &change.after {
@@ -248,32 +334,157 @@ pub(crate) fn apply(
             if change.before.is_some() {
                 let backup = old.join(&change.name);
                 move_to(&live, &backup)?;
-                undo.push(Undo { from: backup.clone(), to: live.clone(), installed: None });
+                undo.push(Undo {
+                    from: backup.clone(),
+                    to: live.clone(),
+                    installed: None,
+                });
                 check_pack(&backup, change.before.as_ref())?;
             }
             if let Some(files) = &change.after {
                 let staged = new.join(&change.name);
                 move_to(&staged, &live)?;
-                undo.push(Undo { from: live, to: staged, installed: Some(files) });
+                undo.push(Undo {
+                    from: live,
+                    to: staged,
+                    installed: Some(files),
+                });
             }
         }
         check_manifest(&manifest, manifest_before)?;
         if manifest_changed {
             if manifest_before.is_some() {
-                let backup = old.join(MANIFEST);
+                let backup = stage.join("old-gnosis.toml");
                 move_to(&manifest, &backup)?;
-                undo.push(Undo { from: backup.clone(), to: manifest.clone(), installed: None });
+                undo.push(Undo {
+                    from: backup.clone(),
+                    to: manifest.clone(),
+                    installed: None,
+                });
                 check_manifest(&backup, manifest_before)?;
             }
-            move_to(&new.join(MANIFEST), &manifest)?;
+            move_to(&next_manifest, &manifest)?;
         }
         Ok(())
     })();
     if let Err(error) = &result
         && let Err(recovery) = rollback(undo, created, &packs)
     {
-        bail!("{error:#}; rollback failed: {recovery:#}; recovery data retained at {}", stage.display());
+        bail!(
+            "{error:#}; rollback failed: {recovery:#}; recovery data retained at {}",
+            stage.display()
+        );
     }
-    fs::remove_dir_all(&stage).with_context(|| format!("cannot clean up {}; transaction result: {result:?}", stage.display()))?;
+    fs::remove_dir_all(&stage).with_context(|| {
+        format!(
+            "cannot clean up {}; transaction result: {result:?}",
+            stage.display()
+        )
+    })?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_round_trips_hidden_and_binary_assets_without_touching_siblings() -> Result<()> {
+        let root = tempfile::tempdir_in(".")?;
+        let root = root.path();
+        let dir = root.join("gnosis/økonomi");
+        let sibling = root.join("gnosis/local");
+        fs::create_dir_all(&sibling)?;
+        fs::write(sibling.join("draft"), b"mine")?;
+        let files = Files::from([
+            ("index.md".into(), b"index".to_vec()),
+            ("assets/.data".into(), vec![0, 255]),
+        ]);
+        let change = |before, after| Change {
+            name: "økonomi".into(),
+            before,
+            after,
+        };
+        apply(root, None, b"v1", vec![change(None, Some(files.clone()))])?;
+        assert_eq!(read_pack(&dir)?, files);
+        fs::write(dir.join("extra"), b"local edit")?;
+        assert!(apply(root, Some(b"v1"), b"v2", vec![change(Some(files), None)]).is_err());
+        assert_eq!(fs::read(root.join(MANIFEST))?, b"v1");
+        apply(
+            root,
+            Some(b"v1"),
+            b"v2",
+            vec![change(Some(read_pack(&dir)?), None)],
+        )?;
+        assert!(!dir.exists() && !root.join(STAGE).exists());
+        assert_eq!(fs::read(sibling.join("draft"))?, b"mine");
+        Ok(())
+    }
+
+    #[test]
+    fn collisions_stale_manifest_and_foreign_lock_leave_workspace_untouched() -> Result<()> {
+        let root = tempfile::tempdir_in(".")?;
+        let root = root.path();
+        let files = Files::from([("A/x".into(), vec![]), ("a/y".into(), vec![])]);
+        let change = Change {
+            name: "pack".into(),
+            before: None,
+            after: Some(files),
+        };
+        assert!(apply(root, None, b"v1", vec![change]).is_err());
+        assert!(fs::read_dir(root)?.next().is_none());
+        fs::write(root.join(MANIFEST), b"changed")?;
+        assert!(apply(root, Some(b"v1"), b"v2", vec![]).is_err());
+        let stage = root.join(STAGE);
+        fs::create_dir(&stage)?;
+        fs::write(stage.join("backup"), b"keep")?;
+        assert!(apply(root, Some(b"changed"), b"v2", vec![]).is_err());
+        assert_eq!(fs::read(stage.join("backup"))?, b"keep");
+        assert_eq!(fs::read(root.join(MANIFEST))?, b"changed");
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_keeps_concurrent_edits_and_restores_independent_backups() -> Result<()> {
+        let root = tempfile::tempdir_in(".")?;
+        let dir = root.path();
+        let live = dir.join("live");
+        let backup = dir.join("backup");
+        let files = Files::from([("index.md".into(), b"installed".to_vec())]);
+        stage_pack(&live, &files)?;
+        fs::write(live.join("index.md"), b"edited")?;
+        fs::write(&backup, b"original")?;
+        let undo = vec![
+            Undo {
+                from: backup,
+                to: dir.join(MANIFEST),
+                installed: None,
+            },
+            Undo {
+                from: live.clone(),
+                to: dir.join("staged"),
+                installed: Some(&files),
+            },
+        ];
+        assert!(rollback(undo, false, dir).is_err());
+        assert_eq!(fs::read(live.join("index.md"))?, b"edited");
+        assert_eq!(fs::read(dir.join(MANIFEST))?, b"original");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_and_executables_are_not_pack_data() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir_in(".")?;
+        let dir = root.path();
+        symlink("missing", dir.join("gnosis"))?;
+        assert!(read_pack(dir).is_err());
+        assert!(apply(dir, None, b"v1", vec![]).is_err());
+        fs::remove_file(dir.join("gnosis"))?;
+        fs::write(dir.join("script"), b"")?;
+        fs::set_permissions(dir.join("script"), fs::Permissions::from_mode(0o755))?;
+        assert!(read_pack(dir).is_err());
+        Ok(())
+    }
 }
