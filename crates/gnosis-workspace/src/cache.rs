@@ -12,7 +12,7 @@ use gnosis_core::search::Index;
 use serde::{Deserialize, Serialize};
 
 // Bump when extraction, tokenization, grouping, or the encoded layout changes.
-pub(super) const VERSION: &str = "passages-v4";
+pub(super) const VERSION: &str = "passages-v5";
 const LIMIT: u64 = 256 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Default)]

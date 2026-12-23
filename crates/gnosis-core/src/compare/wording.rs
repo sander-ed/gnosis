@@ -242,7 +242,15 @@ impl<'a> Wording<'a> {
                 }
             } else if matches!(
                 word,
-                "no" | "not" | "never" | "cannot" | "without" | "ikke" | "aldri" | "ingen" | "uten"
+                "no" | "not"
+                    | "dont"
+                    | "never"
+                    | "cannot"
+                    | "without"
+                    | "ikke"
+                    | "aldri"
+                    | "ingen"
+                    | "uten"
             ) || word.ends_with("n't")
             {
                 negations += 1;
@@ -269,6 +277,28 @@ impl<'a> Wording<'a> {
             negation,
             duration,
         }
+    }
+
+    // A later sentence may contain an unrelated negation. Only narrow to a
+    // complete opening clause when the other passage matches it in full.
+    pub fn opposing_opening(
+        &self,
+        tokens: &'a [Token<'_>],
+        text: &str,
+        short: &Wording<'_>,
+    ) -> Option<Self> {
+        if short.terms.len() < 4
+            || self.shape.len() <= short.shape.len()
+            || !self.shape.starts_with(&short.shape)
+        {
+            return None;
+        }
+        let end = tokens
+            .iter()
+            .position(|t| text[t.bytes.end..].starts_with([',', '.', ';', '!', '?']))?;
+        let opening = Self::new(&tokens[..=end]);
+        (opening.shape == short.shape && opening.negations + short.negations == 1)
+            .then_some(opening)
     }
 
     fn clause(&self, exception: bool) -> Option<&[&str]> {

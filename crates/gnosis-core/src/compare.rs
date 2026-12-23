@@ -190,7 +190,12 @@ fn compare_content(draft: &Passage, other: &Passage) -> Option<Comparison> {
         && draft.property.is_some()
         && draft.property == other.property;
     let (left, right) = (tokenize(&draft.text), tokenize(&other.text));
-    let (a, b) = (Wording::new(&left), Wording::new(&right));
+    let (mut a, mut b) = (Wording::new(&left), Wording::new(&right));
+    if let Some(opening) = a.opposing_opening(&left, &draft.text, &b) {
+        a = opening;
+    } else if let Some(opening) = b.opposing_opening(&right, &other.text, &a) {
+        b = opening;
+    }
     let shared = a.terms.intersection(&b.terms).count();
     let longer = a.terms.len().max(b.terms.len());
     let aligned = a.shape == b.shape;
@@ -291,7 +296,7 @@ fn compare_content(draft: &Passage, other: &Passage) -> Option<Comparison> {
             && draft.scope == other.scope
             && draft.effective.is_some()
             && draft.effective == other.effective;
-        if difference && (!draft_obs || same_measurement) && draft.kind == other.kind {
+        if difference && (!(draft_obs && other_obs) || same_measurement) {
             (
                 "possible_conflict",
                 "Check the conditions and boundary cases with the owner before changing either passage.",

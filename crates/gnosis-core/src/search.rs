@@ -138,6 +138,7 @@ impl Fields {
                     fields.negated |= matches!(
                         word,
                         "not"
+                            | "dont"
                             | "never"
                             | "no"
                             | "without"

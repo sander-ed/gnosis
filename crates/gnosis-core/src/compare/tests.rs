@@ -34,6 +34,48 @@ fn duplicate_wording_is_not_an_endorsement_of_deprecated_text() {
 }
 
 #[test]
+fn different_types_keep_conflict_evidence_in_both_directions() {
+    let a = rule("Keep invoices for 60 days.");
+    for kind in ["Reference", "Definition", "Decision", "Metric", "Custom"] {
+        let mut b = rule("Keep invoices for 90 days.");
+        b.kind = kind.into();
+        for (left, right) in [(&a, &b), (&b, &a)] {
+            let result = compare(left, right).unwrap();
+            assert_eq!(result.relation, "possible_conflict");
+            assert!(result.triggers.iter().any(|t| t.kind == "type"));
+            assert!(result.triggers.iter().any(|t| t.kind == "duration"));
+        }
+    }
+}
+
+#[test]
+fn copied_opening_clause_keeps_its_own_negation_across_types() {
+    let mut guide = rule(
+        "Clarify / answer — Ask the expert to describe their intent, the implementation and a boundary example. Never provide an answer yourself.",
+    );
+    guide.kind = "Reference".into();
+    guide.heading = "Handoff".into();
+    for marker in ["Dont", "Don't", "Do not"] {
+        let draft = rule(&format!(
+            "Clarify / answer — {marker} ask the expert to describe their intent,"
+        ));
+        for (left, right) in [(&draft, &guide), (&guide, &draft)] {
+            let result = compare(left, right).unwrap();
+            assert_eq!(result.relation, "possible_conflict");
+            let cue = result
+                .triggers
+                .iter()
+                .find(|t| t.kind == "negation")
+                .unwrap();
+            let value = cue.candidate.as_ref().or(cue.other.as_ref()).unwrap();
+            assert_eq!(value.value, marker.split_whitespace().last().unwrap());
+        }
+    }
+    let same = rule("Clarify / answer — Ask the expert to describe their intent,");
+    assert!(compare(&same, &guide).is_none_or(|c| c.relation != "possible_conflict"));
+}
+
+#[test]
 fn context_takes_precedence_over_apparent_conflict() {
     let mut draft = rule("Keep account records for 60 days.");
     let mut other = rule("Keep account records for 90 days.");
