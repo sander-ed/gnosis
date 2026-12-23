@@ -384,18 +384,23 @@ tests verify the evaluator, not product accuracy.
 ### Test on macOS
 
 [CI](../.github/workflows/preview.yml) runs the full test suite on Ubuntu.
-For a local Apple Silicon build, run:
+Build all four wheels on Apple Silicon with Xcode Command Line Tools,
+Rosetta 2, `rustup` and `uv`. Install the Rust targets once:
 
 ```sh
-cargo test --workspace --all-targets --locked
-cargo test -p gnosis-cli --no-default-features --locked
-MACOSX_DEPLOYMENT_TARGET=11.0 MATURIN_PEP517_ARGS="--target aarch64-apple-darwin" \
-  uv build --wheel --no-sources --out-dir dist/macos
-uv run --isolated --no-project --python 3.13 scripts/check_release.py aarch64-apple-darwin dist/macos
+rustup target add x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu
 ```
 
-Start with an empty `dist/macos` directory. The last command checks project
-and standalone installs against a temporary offline index and writes `SHA256SUMS`.
+For each release, from the repository root:
+
+```sh
+uv run --isolated --no-project --python 3.13 scripts/build_wheels.py
+```
+
+The script uses Apple's SDK for macOS and Zig for Linux. It checks the
+architecture, metadata and offline uv installation for every target, runs
+both Mac binaries and audits Linux compatibility without executing Linux
+code. The four wheels and `SHA256SUMS` are written to `dist/vVERSION/`.
 
 ### Publish to PyPI
 
@@ -405,10 +410,9 @@ reviewers and restrict deployments to release tags. Configure a
 for `gnosis-pack` with owner `sander-ed`, repository `gnosis`, workflow
 `preview.yml` and environment `pypi`. This does not reserve the name.
 
-Use a new tag matching `v` plus the Cargo workspace version. Publishing a
-stable GitHub release starts Linux CI, then native Linux and macOS jobs on
-both architectures. Each job verifies the wheel with `uv add` and `uv tool
-install`. Review all four artifacts before approving the `pypi` deployment.
-The publisher verifies the checksums and uploads the four wheels together.
-Manual workflow runs exercise packaging without publishing. Tags alone,
-drafts and prereleases do not publish.
+Use a new tag matching `v` plus the Cargo workspace version. Build that
+revision locally and attach the four wheels and `SHA256SUMS` to the draft
+GitHub release. Publishing a stable release starts Linux CI. Review all
+four assets before approving the `pypi` deployment. The publisher checks
+each expected filename and checksum before uploading the wheels together.
+Tags alone, manual workflow runs, drafts and prereleases do not publish.

@@ -106,13 +106,8 @@ def archive(native, stem):
     return path
 
 
-def main(target, dist):
-    tag = f"py3-none-{check_platform(target)}"
-    version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
-    distribution = tomllib.loads(Path("pyproject.toml").read_text())["project"]["name"]
+def verify_metadata(wheel, distribution, version, tag):
     name = f"{distribution.replace('-', '_')}-{version}"
-    wheel = dist / f"{name}-{tag}.whl"
-    require(list(dist.glob("*.whl")) == [wheel], f"Expected exactly one wheel: {wheel}")
     with zipfile.ZipFile(wheel) as package:
         info = f"{name}.dist-info"
         metadata = BytesParser().parsebytes(package.read(f"{info}/METADATA"))
@@ -125,6 +120,15 @@ def main(target, dist):
         tags = BytesParser().parsebytes(package.read(f"{info}/WHEEL")).get_all("Tag")
         require(tags == [tag], f"Expected wheel tag {tag}, got {tags}")
 
+
+def main(target, dist):
+    tag = f"py3-none-{check_platform(target)}"
+    version = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+    distribution = tomllib.loads(Path("pyproject.toml").read_text())["project"]["name"]
+    name = f"{distribution.replace('-', '_')}-{version}"
+    wheel = dist / f"{name}-{tag}.whl"
+    require(list(dist.glob("*.whl")) == [wheel], f"Expected exactly one wheel: {wheel}")
+    verify_metadata(wheel, distribution, version, tag)
     build = Path(os.getenv("CARGO_TARGET_DIR", "target")).resolve()
     native = build / target / "release" / ("gnosis.exe" if os.name == "nt" else "gnosis")
     with tempfile.TemporaryDirectory(dir=build) as project:
