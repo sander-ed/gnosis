@@ -22,8 +22,9 @@ Finance maintains the pack in its own repository. Other projects can
 
 ## Installation
 
-[uv](https://docs.astral.sh/uv/) installs the native executable for your
-platform. No Rust toolchain or repository checkout required.
+The preview wheel targets Apple Silicon Macs. [uv](https://docs.astral.sh/uv/)
+installs it without a Rust toolchain or repository checkout. Linux is tested
+in CI but has no distribution yet.
 
 For an unpublished build, replace `gnosis-pack` below with the
 [URL or path to your platform's wheel](docs/usage.md#install-with-uv).

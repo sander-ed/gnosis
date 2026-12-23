@@ -354,15 +354,21 @@ or possible-conflict precision below 90% in either language. It cannot verify
 independence, representativeness or permission to use the data. Synthetic
 tests verify the evaluator, not product accuracy.
 
-### Build artifacts
+### Test on macOS
 
-The [CI and releases](../.github/workflows/preview.yml) workflow
-builds and tests native CLI wheels on Linux (glibc 2.28+), macOS and Windows,
-each on x86-64 and ARM64. Builds on `main`, manual runs and published GitHub
-Releases upload artifacts to Actions.
-Each target includes a wheel, a native archive with the license, and
-`SHA256SUMS`. Each job tests the package by name against a temporary offline
-index with source builds disabled.
+[CI](../.github/workflows/preview.yml) runs tests on Ubuntu only. It does
+not build or distribute Linux packages. On an Apple Silicon Mac, run:
+
+```sh
+cargo test --workspace --all-targets --locked
+cargo test -p gnosis-cli --no-default-features --locked
+MACOSX_DEPLOYMENT_TARGET=11.0 MATURIN_PEP517_ARGS="--target aarch64-apple-darwin" \
+  uv build --wheel --no-sources --out-dir dist/macos
+uv run --isolated --no-project --python 3.13 scripts/check_release.py aarch64-apple-darwin dist/macos
+```
+
+Start with an empty `dist/macos` directory. The last command checks project
+and standalone installs against a temporary offline index and writes `SHA256SUMS`.
 
 ### Publish to PyPI
 
@@ -372,10 +378,9 @@ reviewers and restrict deployments to release tags. Configure a
 for `gnosis-pack` with owner `sander-ed`, repository `gnosis`, workflow
 `preview.yml` and environment `pypi`. This does not reserve the name.
 
-Publish a stable GitHub Release for the approved tag, for example
-`gh release create v0.4.0 --verify-tag --generate-notes`. The tag must match
-`v` plus the Cargo workspace version. The release starts the workflow
-automatically. Review the six artifacts before approving the `pypi`
-deployment. The publish job verifies checksums and uploads only the tested
-wheels, never a source distribution. Pushing a tag, saving a draft, publishing
-a prerelease or running the workflow manually does not publish to PyPI.
+Use a new tag matching `v` plus the Cargo workspace version. Build and test
+that revision locally, then attach the Apple Silicon wheel and `SHA256SUMS`
+to a draft GitHub Release. Publishing the stable release starts Linux CI.
+Review the assets before approving the `pypi` deployment. Only the matching
+macOS ARM64 wheel is downloaded, checksum-verified and published. Tags alone,
+drafts, prereleases and manual CI runs do not publish to PyPI.
