@@ -258,6 +258,23 @@ impl Index {
             .filter_map(|g| g.members.values().next().map(Box::as_ref))
     }
 
+    /// Stream the same queries as `passages()` followed by `query()`, reusing
+    /// the normalized text and term frequencies already in the index.
+    pub fn audit(&self, limit: usize) -> impl Iterator<Item = (&Passage, Search<'_>)> {
+        self.groups.iter().filter_map(move |(key, group)| {
+            let draft = group.members.values().next()?.as_ref();
+            let result = self.rank(
+                draft,
+                key,
+                &group.fields,
+                limit,
+                MAX_TERMS,
+                POSTINGS_PER_LANE,
+            );
+            Some((draft, result))
+        })
+    }
+
     /// Search at most `limit` distinct groups. Same text at a different
     /// location is evidence, even within the same document.
     pub fn query(&self, draft: &Passage, limit: usize) -> Search<'_> {
@@ -273,6 +290,18 @@ impl Index {
     ) -> Search<'_> {
         let draft_key = Key::new(draft);
         let query = Fields::new(&draft_key);
+        self.rank(draft, &draft_key, &query, limit, max_terms, per_lane)
+    }
+
+    fn rank(
+        &self,
+        draft: &Passage,
+        draft_key: &Key,
+        query: &Fields,
+        limit: usize,
+        max_terms: usize,
+        per_lane: usize,
+    ) -> Search<'_> {
         let mut terms: Vec<_> = query
             .terms
             .iter()
@@ -286,7 +315,7 @@ impl Index {
         terms.truncate(max_terms);
 
         let mut keys = BTreeSet::new();
-        if let Some((key, _)) = self.groups.get_key_value(&draft_key) {
+        if let Some((key, _)) = self.groups.get_key_value(draft_key) {
             keys.insert(key);
         }
         let start = Key {
@@ -297,7 +326,7 @@ impl Index {
             if key.body != draft_key.body {
                 break;
             }
-            if keys.len() >= per_lane && key != &draft_key {
+            if keys.len() >= per_lane && key != draft_key {
                 truncated = true;
                 break;
             }
@@ -361,7 +390,7 @@ impl Index {
                 group,
                 passage,
                 score,
-                same_group: key == &draft_key,
+                same_group: key == draft_key,
                 same_scope: draft_key.scope.is_some() && key.scope == draft_key.scope,
                 exact,
                 typed,

@@ -182,16 +182,21 @@ fn catalog(
     Ok((data.index, manifest, hash))
 }
 
+fn compare_draft(report: &mut DraftCheck, index: &search::Index, units: &[Passage]) {
+    let queries = units
+        .iter()
+        .map(|p| (p, index.query(p, search::CANDIDATE_LIMIT)));
+    compare_all(report, queries, false);
+}
+
 fn compare_all<'a>(
     report: &mut DraftCheck,
-    index: &'a search::Index,
-    drafts: impl Iterator<Item = &'a Passage>,
+    queries: impl Iterator<Item = (&'a Passage, search::Search<'a>)>,
     audit: bool,
 ) {
     let mut shown = BTreeSet::new();
-    for draft in drafts {
+    for (draft, result) in queries {
         report.coverage.queries += 1;
-        let result = index.query(draft, search::CANDIDATE_LIMIT);
         report.coverage.postings_visited += result.postings_visited;
         report.truncated |= result.truncated;
         for hit in result.hits {
@@ -381,9 +386,9 @@ pub fn analyze(
                 .diagnostics
                 .push(no_content(&path.display().to_string()));
         }
-        compare_all(&mut report, &index, units.iter(), false);
+        compare_draft(&mut report, &index, &units);
     } else {
-        compare_all(&mut report, &index, index.passages(), true);
+        compare_all(&mut report, index.audit(search::CANDIDATE_LIMIT), true);
     }
     report.snapshot = hash.finalize().to_string();
     Ok(report)
@@ -412,7 +417,7 @@ pub fn check_draft(root: &Path, pack: &str, relative: &str, bytes: &[u8]) -> Res
     if units.is_empty() {
         report.diagnostics.push(no_content(&id));
     }
-    compare_all(&mut report, &index, units.iter(), false);
+    compare_draft(&mut report, &index, &units);
     hash_part(&mut hash, id.as_bytes());
     hash_part(&mut hash, bytes);
     hash_part(&mut hash, &after["index.md"]);

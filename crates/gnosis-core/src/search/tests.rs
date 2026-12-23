@@ -71,7 +71,7 @@ fn audit_skips_only_its_own_span_and_bounds_large_clusters() {
     copies.reverse();
     index.replace("rules", copies);
     assert_eq!(index.passages().count(), 1);
-    let audit = index.query(index.passages().next().unwrap(), 5);
+    let (_, audit) = index.audit(5).next().unwrap();
     assert_eq!(audit.hits.len(), 1);
     assert_eq!(audit.hits[0].copies, 1_999);
     assert_eq!(audit.hits[0].passage.bytes.start, 20);
@@ -81,6 +81,29 @@ fn audit_skips_only_its_own_span_and_bounds_large_clusters() {
     assert!(index.query(&first, 0).hits.is_empty());
     put(&mut index, first.clone());
     assert!(index.query(&first, 5).hits.is_empty());
+}
+
+#[test]
+fn audit_matches_fresh_queries_after_replacing_a_group_representative() {
+    let mut index = Index::default();
+    for (path, text) in [
+        ("a", "Lån etter 90 dager"),
+        ("b", "LÅN etter 90 dager"),
+        ("c", "Lån etter 60 dager"),
+        ("d", "Ikke lån etter 90 dager"),
+    ] {
+        put(&mut index, passage(path, text));
+    }
+    index.replace("a", vec![]);
+    let expected: Vec<_> = index
+        .passages()
+        .map(|p| (&p.path, format!("{:?}", index.query(p, 1))))
+        .collect();
+    let actual: Vec<_> = index
+        .audit(1)
+        .map(|(p, hits)| (&p.path, format!("{hits:?}")))
+        .collect();
+    assert_eq!(actual, expected);
 }
 
 #[test]
