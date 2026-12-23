@@ -209,6 +209,16 @@ impl Snapshot {
         self.blobs(indexes)
     }
 
+    pub fn index(&self, name: &str) -> Result<Vec<u8>> {
+        validate_component(name)?;
+        let path = format!("gnosis/{name}/index.md");
+        let entry = self
+            .entries
+            .get(&path)
+            .with_context(|| format!("missing {path}"))?;
+        self.file(&path, entry)
+    }
+
     pub fn pack(&self, name: &str) -> Result<BTreeMap<String, Vec<u8>>> {
         validate_component(name)?;
         let prefix = format!("gnosis/{name}/");

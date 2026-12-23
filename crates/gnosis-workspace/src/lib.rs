@@ -1,4 +1,7 @@
 //! Native workspace operations. Knowledge is always materialized as plain files.
+mod analysis;
+mod author;
+mod cache;
 mod lint;
 mod manifest;
 mod storage;
@@ -11,6 +14,8 @@ use anyhow::{Context, Result, bail, ensure};
 use gnosis_core::{PackInfo, Severity, inspect_index, render_index};
 use gnosis_git::{Snapshot, Store};
 
+pub use analysis::{Coverage, DraftCheck, Finding, analyze, apply_draft, check_draft};
+pub use author::{Page, add_concept, show};
 pub use lint::lint;
 pub use manifest::Source;
 use manifest::{Manifest, validate_name};
@@ -18,10 +23,12 @@ use storage::{Change, apply, read_pack};
 
 type Files = BTreeMap<String, Vec<u8>>;
 
+#[derive(serde::Serialize)]
 pub struct Pack {
     pub name: String,
     pub info: PackInfo,
     pub source: Option<Source>,
+    pub revision: Option<String>,
 }
 
 fn directories(root: &Path) -> Result<BTreeSet<String>> {
@@ -102,6 +109,7 @@ pub fn list(root: &Path) -> Result<Vec<Pack>> {
                 .with_context(|| format!("invalid index for {name}"))?;
             Ok(Pack {
                 source: manifest.origin(&name).cloned(),
+                revision: manifest.packs.get(&name).map(|p| p.revision.clone()),
                 name,
                 info,
             })
@@ -138,12 +146,12 @@ impl Sources {
     }
 }
 
-fn resolve(store: &mut Sources, name: &str, mut source: Source) -> Result<(Source, String, Files)> {
+fn origin(store: &mut Sources, name: &str, mut source: Source) -> Result<Source> {
     let mut visited = BTreeSet::new();
     loop {
         ensure!(visited.insert(source.clone()), "origin cycle for {name}");
         ensure!(visited.len() <= 16, "too many origin redirects for {name}");
-        let (repo, manifest) = store
+        let (_, manifest) = store
             .open(&source.git, Some(&source.branch))
             .with_context(|| format!("cannot access origin {} for {name}", source.git))?;
         if let Some(next) = manifest.origin(name) {
@@ -154,17 +162,23 @@ fn resolve(store: &mut Sources, name: &str, mut source: Source) -> Result<(Sourc
             source = next.clone();
             continue;
         }
-        let files = repo.pack(name)?;
-        inspect_index(files.get("index.md").context("pack has no root index.md")?)
-            .with_context(|| format!("invalid owner or metadata for {name}"))?;
-        if let Some(error) = lint::check(&files)
-            .into_iter()
-            .find(|d| d.severity == Severity::Error)
-        {
-            bail!("{name}/{}: {}", error.path, error.message);
-        }
-        return Ok((source, repo.revision.clone(), files));
+        return Ok(source);
     }
+}
+
+fn resolve(store: &mut Sources, name: &str, source: Source) -> Result<(Source, String, Files)> {
+    let source = origin(store, name, source)?;
+    let (repo, _) = store.open(&source.git, Some(&source.branch))?;
+    let files = repo.pack(name)?;
+    inspect_index(files.get("index.md").context("pack has no root index.md")?)
+        .with_context(|| format!("invalid owner or metadata for {name}"))?;
+    if let Some(error) = lint::check(&files)
+        .into_iter()
+        .find(|d| d.severity == Severity::Error)
+    {
+        bail!("{name}/{}: {}", error.path, error.message);
+    }
+    Ok((source, repo.revision.clone(), files))
 }
 
 /// Selection runs before any project writes. A cancelled picker returns an empty list.
@@ -172,6 +186,7 @@ pub fn add(
     root: &Path,
     repository: &str,
     branch: Option<&str>,
+    requested: Vec<String>,
     select: impl FnOnce(&[Pack]) -> Result<Vec<String>>,
 ) -> Result<Vec<String>> {
     let (mut manifest, before) = Manifest::read(root)?;
@@ -186,33 +201,43 @@ pub fn add(
         repository.to_owned()
     };
     let mut store = Sources::default();
-    let (repo, remote) = store.open(&git, branch)?;
+    let (repo, _) = store.open(&git, branch)?;
     let source = Source {
         git,
         branch: repo.branch.clone(),
     };
-    let mut offers = Vec::new();
-    for (name, index) in repo.indexes()? {
-        validate_name(&name)?;
-        let info = inspect_index(&index).with_context(|| format!("invalid index for {name}"))?;
-        offers.push(Pack {
-            source: Some(remote.origin(&name).unwrap_or(&source).clone()),
-            name,
-            info,
-        });
-    }
-    ensure!(!offers.is_empty(), "no packs in this repository");
-    let selected = select(&offers)?;
+    let indexes = repo.indexes()?;
+    ensure!(!indexes.is_empty(), "no packs in this repository");
+    let selected = if requested.is_empty() {
+        let mut offers = Vec::new();
+        for (name, local) in &indexes {
+            validate_name(name)?;
+            let owner = origin(&mut store, name, source.clone())?;
+            let (repo, _) = store.open(&owner.git, Some(&owner.branch))?;
+            let info = if owner == source {
+                inspect_index(local)
+            } else {
+                inspect_index(&repo.index(name)?)
+            }
+            .with_context(|| format!("invalid index for {name}"))?;
+            offers.push(Pack {
+                source: Some(owner),
+                revision: Some(repo.revision.clone()),
+                name: name.clone(),
+                info,
+            });
+        }
+        select(&offers)?
+    } else {
+        requested
+    };
     if selected.is_empty() {
         return Ok(selected);
     }
     let installed = directories(root)?;
     let mut changes = vec![];
     for name in &selected {
-        ensure!(
-            offers.iter().any(|offer| &offer.name == name),
-            "unknown pack {name}"
-        );
+        ensure!(indexes.contains_key(name), "unknown pack {name}");
         check_destination(root, &installed, name)?;
         ensure!(
             !manifest.packs.contains_key(name),
@@ -229,13 +254,21 @@ pub fn add(
     apply(
         root,
         before.as_deref(),
-        toml::to_string(&manifest)?.as_bytes(),
+        &manifest.render(before.as_deref())?,
         changes,
     )?;
     Ok(selected)
 }
 
 pub fn sync(root: &Path) -> Result<Vec<String>> {
+    synchronize(root, false)
+}
+
+pub fn preview_sync(root: &Path) -> Result<Vec<String>> {
+    synchronize(root, true)
+}
+
+fn synchronize(root: &Path, preview: bool) -> Result<Vec<String>> {
     let (mut manifest, before) = Manifest::read(root)?;
     let mut store = Sources::default();
     let mut changes = vec![];
@@ -265,11 +298,11 @@ pub fn sync(root: &Path) -> Result<Vec<String>> {
             });
         }
     }
-    if !changes.is_empty() {
+    if !preview && !changes.is_empty() {
         apply(
             root,
             before.as_deref(),
-            toml::to_string(&manifest)?.as_bytes(),
+            &manifest.render(before.as_deref())?,
             changes,
         )?;
     }
@@ -296,7 +329,7 @@ pub fn remove(root: &Path, name: &str) -> Result<()> {
     apply(
         root,
         before.as_deref(),
-        toml::to_string(&manifest)?.as_bytes(),
+        &manifest.render(before.as_deref())?,
         changes,
     )
 }

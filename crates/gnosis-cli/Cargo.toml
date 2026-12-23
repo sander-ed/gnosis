@@ -15,8 +15,13 @@ anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
 gnosis-workspace.workspace = true
 gnosis-core.workspace = true
+gnosis-ingest = { workspace = true, optional = true }
 serde_json = "1"
+tempfile.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 toml = "0.9"
+
+[features]
+default = ["ingest"]
+ingest = ["dep:gnosis-ingest"]

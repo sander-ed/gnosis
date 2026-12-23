@@ -11,3 +11,4 @@ percent-encoding.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true
 serde_yaml_ng.workspace = true
+unicode-normalization.workspace = true

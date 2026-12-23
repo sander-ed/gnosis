@@ -41,6 +41,16 @@ pub(super) fn missing(
     fallback: bool,
     contains: &impl Fn(&str) -> bool,
 ) -> Option<String> {
+    let target = resolve(source, uri, fallback, contains)?;
+    (!contains(&target)).then_some(target)
+}
+
+pub(super) fn resolve(
+    source: &str,
+    uri: &str,
+    fallback: bool,
+    contains: &impl Fn(&str) -> bool,
+) -> Option<String> {
     let raw = uri.split(['?', '#']).next()?;
     let path = percent_decode_str(raw).decode_utf8().ok()?;
     if path.is_empty()
@@ -53,16 +63,17 @@ pub(super) fn missing(
     let directory = source.rsplit_once('/').map_or("", |(dir, _)| dir);
     let relative = !path.starts_with('/') && !directory.is_empty();
     let target = normalize(if relative { directory } else { "" }, &path)?;
-    if target.is_empty() || contains(&target) {
+    if target.is_empty() {
         return None;
     }
     if fallback
         && relative
+        && !contains(&target)
         && let Some(root) = normalize("", &path)
         && root != target
         && contains(&root)
     {
-        return None;
+        return Some(root);
     }
     Some(target)
 }

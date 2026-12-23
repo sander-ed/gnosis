@@ -1,21 +1,41 @@
-use std::io::{self, IsTerminal, Write};
-use std::path::PathBuf;
+#[cfg(feature = "ingest")]
+mod ingest;
+mod report;
+mod ui;
+
+use std::io::{self, IsTerminal};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand};
+use anyhow::{Result, ensure};
+use clap::builder::styling::{AnsiColor, Styles};
+use clap::{ColorChoice, Parser, Subcommand, ValueEnum};
 use gnosis_core::Severity;
-use gnosis_workspace::{self as workspace, Pack};
+use gnosis_workspace as workspace;
 use serde_json::json;
 
+use report::{Format, ReportOptions};
+use ui::{Ui, count_label};
+
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Cyan.on_default().bold())
+    .usage(AnsiColor::Cyan.on_default().bold())
+    .literal(AnsiColor::Green.on_default().bold())
+    .placeholder(AnsiColor::Magenta.on_default());
+
 #[derive(Parser)]
-#[command(name = "gnosis", version, about)]
+#[command(name = "gnosis", version, styles = STYLES,
+    about = "Write, check and share context packs with Git",
+    after_help = "Start here:\n  gnosis create risk --owner \"Credit Risk\"\n  gnosis new risk rules/default --body \"Default starts after 90 days.\"\n  gnosis lint\n\nRun gnosis without arguments to see this workspace.")]
 struct Cli {
     /// Project directory.
-    #[arg(short = 'C', default_value = ".", global = true)]
+    #[arg(short = 'C', long, default_value = ".", global = true)]
     directory: PathBuf,
+    /// Color terminal output.
+    #[arg(long, global = true, value_enum, default_value_t = ColorChoice::Auto)]
+    color: ColorChoice,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -28,155 +48,367 @@ enum Command {
         #[arg(long, short, default_value = "")]
         description: String,
     },
-    /// Install packs from a Git repository. Omit names for an interactive picker.
+    /// Write a draft concept and link it from the pack index.
+    New {
+        pack: String,
+        /// Bundle-relative path, e.g. rules/default (.md optional).
+        path: String,
+        #[arg(long = "type", short = 't', default_value = "Rule")]
+        kind: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, short, default_value = "")]
+        body: String,
+    },
+    /// List local and imported packs offline.
+    #[command(visible_alias = "ls")]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read an index or concept, its origin and its direct references.
+    Show {
+        pack: String,
+        #[arg(default_value = "index.md")]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check structure and links; optionally compare passage wording.
+    Lint(Lint),
+    #[cfg(feature = "ingest")]
+    /// Turn local evidence into a draft with expert review and owner approval.
+    Ingest(ingest::Args),
+    /// Import packs from Git. Omit names to choose interactively.
     Add {
         repository: String,
         packs: Vec<String>,
         #[arg(long)]
         branch: Option<String>,
     },
-    /// List local and imported packs offline.
-    List,
-    /// Replace imported folders with their latest upstream contents, discarding local edits.
-    Sync,
-    /// Delete an imported folder and its local edits. Never removes authored packs.
-    Remove { name: String },
-    /// Check Markdown structure and local references. No initialization required.
-    Lint {
-        path: Option<PathBuf>,
+    /// Replace imports from their origins, discarding local edits and additions.
+    Sync {
+        /// Fetch and validate; show what would change without writing.
         #[arg(long)]
-        json: bool,
+        dry_run: bool,
     },
+    /// Delete an import and its local edits. Never removes authored packs.
+    Remove { name: String },
+    /// Try a 90-day threshold review in a disposable offline workspace.
+    Demo(ReportOptions),
 }
 
-fn display(pack: &Pack) {
-    let origin = pack
-        .source
-        .as_ref()
-        .map(|s| format!("{} ({})", s.git, s.branch))
-        .unwrap_or_else(|| "local".into());
-    println!("{}  {}  {origin}", pack.name, pack.info.owner);
-    if !pack.info.description.is_empty() {
-        println!("    {}", pack.info.description);
-    }
+#[derive(clap::Args)]
+struct Lint {
+    /// Inspect a standalone bundle without applying workspace policy.
+    #[arg(conflicts_with_all = ["candidate", "overlap"])]
+    path: Option<PathBuf>,
+    /// Compare a draft .md file or bundle against installed packs, without installing it.
+    #[arg(long, value_name = "PATH", conflicts_with = "overlap")]
+    candidate: Option<PathBuf>,
+    /// Exclude a draft's previous version, not equal text in other documents.
+    #[arg(long, requires = "candidate", value_name = "PACK/PATH.md")]
+    replaces: Option<String>,
+    /// Look for duplicate wording and possible conflicts in installed packs.
+    #[arg(long)]
+    overlap: bool,
+    /// Limit comparison to named packs (repeatable).
+    #[arg(long, value_name = "NAME")]
+    pack: Vec<String>,
+    #[command(flatten)]
+    report: ReportOptions,
 }
 
-fn pick(offers: &[Pack]) -> Result<Vec<String>> {
+fn lint(root: &Path, args: Lint, ui: Ui) -> Result<ExitCode> {
+    let analysis = args.candidate.is_some() || args.overlap;
     ensure!(
-        io::stdin().is_terminal() && io::stdout().is_terminal(),
-        "specify one or more packs: gnosis add <repository> <pack>..."
+        analysis || args.pack.is_empty(),
+        "--pack needs --candidate or --overlap"
     );
-    for (i, pack) in offers.iter().enumerate() {
-        print!("  {}. ", i + 1);
-        display(pack);
+    let report = if analysis {
+        workspace::analyze(
+            root,
+            args.candidate.as_deref(),
+            &args.pack,
+            args.replaces.as_deref(),
+        )?
+    } else {
+        let (documents, diagnostics) = workspace::lint(root, args.path)?;
+        workspace::DraftCheck {
+            diagnostics,
+            coverage: workspace::Coverage {
+                documents,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    };
+    let count = report.coverage.documents;
+    let (outcome, code) = if report
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error)
+    {
+        ("failed", 1)
+    } else if count == 0 || (analysis && report.coverage.queries == 0) {
+        ("not_checked", 2)
+    } else if report.truncated {
+        ("limited", 0)
+    } else if !report.findings.is_empty() {
+        ("review", 0)
+    } else {
+        ("passed", 0)
+    };
+    let format = args.report.format();
+    if matches!(format, Format::Json | Format::Llm) {
+        let complete =
+            count != 0 && (!analysis || report.coverage.queries != 0) && !report.truncated;
+        report::machine(format, &report, analysis, outcome, complete);
+    } else if format == Format::Md {
+        report::md(&report, analysis, outcome);
+    } else {
+        if analysis {
+            ui.analysis(&report);
+        } else {
+            ui.diagnostics(&report.diagnostics);
+        }
+        let warnings = report
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Warning)
+            .count();
+        match code {
+            2 => println!("Nothing to check. Add a typed Markdown concept with a body."),
+            1 => println!(
+                "{}",
+                ui.paint("1;31", "Check failed. Resolve the errors above.")
+            ),
+            _ if warnings != 0 => {
+                println!("{}, no blocking errors.", count_label(warnings, "warning"))
+            }
+            _ if !analysis => ui.done(&format!(
+                "Checked {}: passed",
+                count_label(count, "document")
+            )),
+            _ => (),
+        }
     }
-    print!("Select pack numbers separated by spaces (Enter to cancel): ");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    line.split_whitespace()
-        .map(|s| {
-            let n = s.parse::<usize>().context("expected a pack number")?;
-            ensure!((1..=offers.len()).contains(&n), "unknown pack number {n}");
-            Ok(offers[n - 1].name.clone())
-        })
-        .collect()
+    Ok(ExitCode::from(code))
 }
 
-fn run(cli: Cli) -> Result<ExitCode> {
+fn document(path: &str) -> String {
+    if path.ends_with(".md") {
+        path.to_owned()
+    } else {
+        format!("{path}.md")
+    }
+}
+
+fn demo(ui: Ui, format: Format) -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let human = format == Format::Human;
+    if human {
+        println!("{}\n", ui.title("On day 90, is this loan in default?"));
+    }
+    let run = |args: &[&str]| -> Result<()> {
+        let example = args
+            .iter()
+            .map(|s| {
+                if s.contains(' ') {
+                    format!("{s:?}")
+                } else {
+                    s.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        if human {
+            println!("{}", ui.paint("2", &format!("$ gnosis {example}")));
+        }
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        if !human && args[0] != "lint" {
+            child.stdout(std::process::Stdio::null());
+        }
+        let status = child
+            .current_dir(dir.path())
+            .env("GNOSIS_CACHE_DIR", dir.path().join("cache"))
+            .args(["--color", if ui.0 { "always" } else { "never" }])
+            .args(args)
+            .status()?;
+        ensure!(status.success(), "demo command failed: {status}");
+        if human {
+            println!();
+        }
+        Ok(())
+    };
+    run(&["create", "risk", "--owner", "Risk"])?;
+    run(&[
+        "new",
+        "risk",
+        "rules/default",
+        "--body",
+        "Retail loans default after more than 90 days.",
+    ])?;
+    let draft = gnosis_core::concept::template(
+        "Rule",
+        "Default",
+        "Retail loans default after at least 90 days.",
+    )?;
+    std::fs::write(dir.path().join("draft.md"), draft)?;
+    if human {
+        run(&["lint", "--candidate", "draft.md"])
+    } else {
+        run(&[
+            "lint",
+            "--candidate",
+            "draft.md",
+            "--output",
+            format.to_possible_value().unwrap().get_name(),
+        ])
+    }
+}
+
+fn run(cli: Cli, ui: Ui) -> Result<ExitCode> {
     let root = cli.directory.as_path();
-    match cli.command {
+    let Some(command) = cli.command else {
+        ui.list(&workspace::list(root)?, true);
+        return Ok(ExitCode::SUCCESS);
+    };
+    match command {
+        Command::Demo(options) => demo(ui, options.format())?,
         Command::Create {
             name,
             owner,
             description,
         } => {
             workspace::create(root, &name, &owner, &description)?;
-            println!("Created gnosis/{name}/index.md");
+            ui.done(&format!("Created gnosis/{name}/index.md"));
+            ui.hint(&format!("Next: gnosis new {name} rules/example"));
         }
+        Command::New {
+            pack,
+            path,
+            kind,
+            title,
+            body,
+        } => {
+            let path = document(&path);
+            let title = title.unwrap_or_else(|| {
+                let label = path
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .trim_end_matches(".md")
+                    .replace('-', " ");
+                let mut chars = label.chars();
+                chars
+                    .next()
+                    .map(|c| c.to_uppercase().to_string() + chars.as_str())
+                    .unwrap_or_default()
+            });
+            workspace::add_concept(root, &pack, &path, &kind, &title, &body)?;
+            ui.done(&format!(
+                "Created gnosis/{pack}/{path} and linked it from index.md"
+            ));
+            ui.hint("Edit the draft, then run gnosis lint.");
+        }
+        Command::List { json } => {
+            let packs = workspace::list(root)?;
+            if json {
+                println!(
+                    "{}",
+                    json!({"schema_version":1,"operation":"list","packs":packs})
+                );
+            } else {
+                ui.list(&packs, false);
+            }
+        }
+        Command::Show { pack, path, json } => {
+            let page = workspace::show(root, &pack, &document(&path))?;
+            if json {
+                println!(
+                    "{}",
+                    json!({"schema_version":1,"operation":"show","pack":pack,"document":page})
+                );
+            } else {
+                ui.page(&page);
+            }
+        }
+        Command::Lint(args) => return lint(root, args, ui),
+        #[cfg(feature = "ingest")]
+        Command::Ingest(args) => return ingest::run(root, args, ui.0),
         Command::Add {
             repository,
             packs,
             branch,
         } => {
-            let added = workspace::add(root, &repository, branch.as_deref(), |offers| {
-                if packs.is_empty() {
-                    pick(offers)
-                } else {
-                    Ok(packs)
-                }
+            ensure!(
+                !packs.is_empty() || (io::stdin().is_terminal() && io::stdout().is_terminal()),
+                "specify one or more packs: gnosis add <repository> <pack>..."
+            );
+            let added = workspace::add(root, &repository, branch.as_deref(), packs, |offers| {
+                ui.pick(offers)
             })?;
             if added.is_empty() {
                 println!("Cancelled. Nothing changed.");
             } else {
-                println!(
+                ui.done(&format!(
                     "Added {}. Sync replaces local edits to imports.",
                     added.join(", ")
-                );
+                ));
             }
         }
-        Command::List => {
-            for pack in workspace::list(root)? {
-                display(&pack);
-            }
-        }
-        Command::Sync => {
-            let changed = workspace::sync(root)?;
-            if changed.is_empty() {
-                println!("Up to date.");
+        Command::Sync { dry_run } => {
+            let changed = if dry_run {
+                workspace::preview_sync(root)?
             } else {
-                println!("Updated {}", changed.join(", "));
+                workspace::sync(root)?
+            };
+            if changed.is_empty() {
+                ui.done("Up to date.");
+            } else if dry_run {
+                println!(
+                    "Would replace {} including local edits. Nothing changed.",
+                    changed.join(", ")
+                );
+            } else {
+                ui.done(&format!("Updated {}", changed.join(", ")));
             }
         }
         Command::Remove { name } => {
             workspace::remove(root, &name)?;
-            println!("Removed {name}");
-        }
-        Command::Lint { path, json } => {
-            let (count, diagnostics, error) = match workspace::lint(root, path) {
-                Ok((count, diagnostics)) => (count, diagnostics, None),
-                Err(e) => (0, vec![], Some(format!("{e:#}"))),
-            };
-            let (outcome, code) = if error.is_some() {
-                ("incomplete", 2)
-            } else if count == 0 {
-                ("not_checked", 2)
-            } else if diagnostics.iter().any(|d| d.severity == Severity::Error) {
-                ("failed", 1)
-            } else {
-                ("passed", 0)
-            };
-            if json {
-                println!(
-                    "{}",
-                    json!({
-                        "operation": "lint", "schema_version": 1, "outcome": outcome,
-                        "coverage": {"documents": count, "complete": code != 2},
-                        "diagnostics": diagnostics, "error": error,
-                    })
-                );
-            } else if let Some(error) = error {
-                eprintln!("Lint incomplete: {error}");
-            } else if count == 0 {
-                eprintln!("No Markdown documents to check.");
-            } else {
-                for d in diagnostics {
-                    println!(
-                        "{}:{}..{} [{:?} {}] {}",
-                        d.path, d.bytes.start, d.bytes.end, d.severity, d.code, d.message
-                    );
-                }
-                println!("Checked {count} documents: {outcome}");
-            }
-            return Ok(ExitCode::from(code));
+            ui.done(&format!("Removed {name}"));
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
-    run(Cli::parse()).unwrap_or_else(|error| {
-        eprintln!("error: {error:#}");
-        ExitCode::FAILURE
+    let cli = Cli::parse();
+    let stdout = Ui(ui::color(cli.color, io::stdout().is_terminal()));
+    let stderr = Ui(ui::color(cli.color, io::stderr().is_terminal()));
+    let format = match &cli.command {
+        Some(Command::Lint(args)) => args.report.format(),
+        Some(Command::Demo(options)) => options.format(),
+        _ => Format::Human,
+    };
+    let operation = match &cli.command {
+        Some(Command::Lint(_) | Command::Demo(_)) if format != Format::Human => Some("lint"),
+        Some(Command::Show { json: true, .. }) => Some("show"),
+        Some(Command::List { json: true }) => Some("list"),
+        _ => None,
+    };
+    run(cli, stdout).unwrap_or_else(|error| {
+        if format == Format::Md {
+            println!("# Gnosis lint: incomplete\n\n{}", report::markdown(&format!("{error:#}")));
+        } else if let Some(operation) = operation {
+            println!("{}", json!({
+                "operation":operation, "schema_version":1, "outcome":"incomplete",
+                "coverage":{"documents":0,"complete":false}, "diagnostics":[], "error":format!("{error:#}")
+            }));
+        } else {
+            eprintln!("{} {}", stderr.paint("1;31", "error:"), ui::plain(&format!("{error:#}")));
+        }
+        ExitCode::from(2)
     })
 }

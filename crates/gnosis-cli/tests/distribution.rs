@@ -103,6 +103,11 @@ fn follows_the_real_owner_and_restores_only_imported_files() {
     fs::write(&installed, rule(70)).unwrap();
     let extra = root.join("gnosis/bank-risk-default/extra.md");
     fs::write(&extra, rule(20)).unwrap();
+    assert!(ok(run(root, &["sync", "--dry-run"])).contains(pack));
+    assert_eq!(fs::read_to_string(&installed).unwrap(), rule(70));
+    assert!(extra.exists());
+    assert!(!run(root, &["new", pack, "local-rule"]).status.success());
+    assert!(!root.join("gnosis/bank-risk-default/local-rule.md").exists());
     ok(run(root, &["sync"]));
     assert_eq!(fs::read_to_string(&installed).unwrap(), rule(60));
     assert!(!extra.exists());
@@ -121,6 +126,78 @@ fn follows_the_real_owner_and_restores_only_imported_files() {
     assert!(local.exists());
     assert!(!root.join(".gnosis").exists());
     assert!(!root.join("gnosis.lock").exists());
+}
+
+#[test]
+fn interrupted_manifest_swap_never_turns_an_import_into_a_local_pack() {
+    let source = repo();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    author(source.path(), "risk");
+    publish(source.path());
+    ok(run(root, &["add", source.path().to_str().unwrap(), "risk"]));
+    let stage = root.join(".gnosis-stage");
+    fs::create_dir(&stage).unwrap();
+    let backup = stage.join("old-gnosis.toml");
+    let manifest = root.join("gnosis.toml");
+    fs::rename(&manifest, &backup).unwrap();
+    for args in [vec!["list"], vec!["sync"], vec!["new", "risk", "mine"]] {
+        let err = run(root, &args);
+        assert!(!err.status.success());
+        assert!(String::from_utf8_lossy(&err.stderr).contains("interrupted"));
+    }
+    assert!(!root.join("gnosis/risk/mine.md").exists());
+    fs::rename(backup, manifest).unwrap();
+    fs::remove_dir(stage).unwrap();
+    assert!(!ok(run(root, &["list"])).contains("  local"));
+    assert_eq!(ok(run(root, &["sync"])), "Up to date.\n");
+}
+
+#[test]
+fn picker_resolves_successive_ownership_changes_before_selection() {
+    let original = repo();
+    let mirror = repo();
+    let successor = repo();
+    let project = tempdir().unwrap();
+    author(original.path(), "risk");
+    publish(original.path());
+    ok(run(
+        mirror.path(),
+        &["add", original.path().to_str().unwrap(), "risk"],
+    ));
+    publish(mirror.path());
+    ok(run(
+        successor.path(),
+        &["create", "risk", "--owner", "Successor"],
+    ));
+    let revision = publish(successor.path());
+    fs::rename(
+        original.path().join("gnosis/risk"),
+        original.path().join("retired"),
+    )
+    .unwrap();
+    ok(run(
+        original.path(),
+        &["add", successor.path().to_str().unwrap(), "risk"],
+    ));
+    publish(original.path());
+    gnosis_workspace::add(
+        project.path(),
+        mirror.path().to_str().unwrap(),
+        None,
+        vec![],
+        |offers| {
+            assert_eq!(offers[0].info.owner, "Successor");
+            assert_eq!(
+                offers[0].source.as_ref().unwrap().git,
+                successor.path().canonicalize().unwrap().to_str().unwrap()
+            );
+            assert_eq!(offers[0].revision.as_ref().unwrap(), &revision);
+            Ok(vec![])
+        },
+    )
+    .unwrap();
+    assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
 }
 
 #[test]

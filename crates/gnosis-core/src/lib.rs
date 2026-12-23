@@ -7,9 +7,14 @@ use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde::Serialize;
 use serde_yaml_ng::{Mapping, Value};
 
+pub mod compare;
+pub mod concept;
+pub mod passage;
 mod paths;
+pub mod profile;
+pub mod search;
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub struct PackInfo {
     pub owner: String,
     pub title: String,

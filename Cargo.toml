@@ -4,6 +4,7 @@ members = [
     "crates/gnosis-git",
     "crates/gnosis-workspace",
     "crates/gnosis-cli",
+    "crates/gnosis-ingest",
 ]
 resolver = "3"
 
@@ -16,6 +17,7 @@ publish = false
 [workspace.dependencies]
 gnosis-core = { path = "crates/gnosis-core" }
 gnosis-git = { path = "crates/gnosis-git" }
+gnosis-ingest = { path = "crates/gnosis-ingest" }
 gnosis-workspace = { path = "crates/gnosis-workspace" }
 anyhow = "1"
 percent-encoding = "2"

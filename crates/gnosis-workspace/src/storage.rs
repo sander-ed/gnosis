@@ -27,6 +27,16 @@ fn metadata(path: &Path) -> Result<Option<Metadata>> {
     }
 }
 
+pub(super) fn ensure_idle(root: &Path) -> Result<()> {
+    let stage = root.join(STAGE);
+    ensure!(
+        metadata(&stage)?.is_none(),
+        "operation in progress or interrupted; inspect {} before retrying",
+        stage.display()
+    );
+    Ok(())
+}
+
 fn directory(path: &Path) -> Result<bool> {
     let Some(meta) = metadata(path)? else {
         return Ok(false);
@@ -288,11 +298,7 @@ pub(crate) fn apply(
         Ok(exists)
     };
     ensure!(directory(root)?, "workspace not found: {}", root.display());
-    ensure!(
-        metadata(&stage)?.is_none(),
-        "operation in progress or interrupted; inspect {} before retrying",
-        stage.display()
-    );
+    ensure_idle(root)?;
     check()?;
     if !manifest_changed && changes.iter().all(|c| c.before == c.after) {
         return Ok(());
