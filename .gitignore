@@ -1,8 +1,7 @@
-/bin/
 /target/
-/.gnosis/
+/z_input/
+/.venv/
+/dist/
+/.gnosis-stage/
 /.agents/
-/.github/*
-!/.github/workflows/
-gnosis.lock
-Cargo.lock
+.DS_Store

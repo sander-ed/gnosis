@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
+
+[project]
+name = "gnosis-cli"
+dynamic = ["version"]
+description = "Native CLI for portable, Git-backed context packs"
+requires-python = ">=3.9"
+license = "MIT"
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "crates/gnosis-cli/Cargo.toml"
+locked = true

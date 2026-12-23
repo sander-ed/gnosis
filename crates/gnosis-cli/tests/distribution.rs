@@ -1,0 +1,166 @@
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use tempfile::{TempDir, tempdir};
+
+fn run(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_gnosis"))
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn ok(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    ok(Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+        ])
+        .args(args)
+        .output()
+        .unwrap())
+}
+
+fn repo() -> TempDir {
+    let dir = tempdir().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "trunk"]);
+    dir
+}
+
+fn publish(dir: &Path) -> String {
+    git(dir, &["add", "gnosis", "gnosis.toml"]);
+    git(dir, &["commit", "-qm", "Fixture"]);
+    git(dir, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+fn author(root: &Path, name: &str) {
+    ok(run(
+        root,
+        &[
+            "create",
+            name,
+            "--owner",
+            "Risk: team #2",
+            "--description",
+            "Lån",
+        ],
+    ));
+    assert!(ok(run(root, &["list"])).contains("Risk: team #2"));
+}
+
+fn rule(days: u32) -> String {
+    format!("---\ntype: Rule\n---\n\nDefault after {days} days.\n")
+}
+
+#[test]
+fn follows_the_real_owner_and_restores_only_imported_files() {
+    let owner = repo();
+    let middle = repo();
+    let project = repo();
+    let pack = "bank-risk-default";
+    let rule_path = "gnosis/bank-risk-default/rule.md";
+    let origin = owner.path().canonicalize().unwrap();
+    author(&origin, pack);
+    fs::write(origin.join(rule_path), rule(90)).unwrap();
+    publish(&origin);
+    ok(run(middle.path(), &["add", origin.to_str().unwrap(), pack]));
+    publish(middle.path());
+    fs::write(origin.join(rule_path), rule(60)).unwrap();
+    let revision = publish(&origin);
+    let root = project.path();
+    author(root, "bank-local");
+    let local = root.join("gnosis/bank-local/local.md");
+    fs::write(&local, rule(45)).unwrap();
+    ok(run(root, &["add", middle.path().to_str().unwrap(), pack]));
+    let installed = root.join(rule_path);
+    assert_eq!(fs::read_to_string(&installed).unwrap(), rule(60));
+    let manifest = fs::read_to_string(root.join("gnosis.toml")).unwrap();
+    let parsed = manifest.parse::<toml::Table>().unwrap();
+    let pin = &parsed["packs"][pack];
+    let source = &parsed["sources"][pin["source"].as_str().unwrap()];
+    assert_eq!(source["git"].as_str().unwrap(), origin.to_str().unwrap());
+    assert_eq!(source["branch"].as_str(), Some("trunk"));
+    assert_eq!(pin["revision"].as_str().unwrap(), revision);
+    assert!(!manifest.contains(middle.path().to_str().unwrap()));
+    publish(root);
+    drop(middle);
+    fs::write(&installed, rule(70)).unwrap();
+    let extra = root.join("gnosis/bank-risk-default/extra.md");
+    fs::write(&extra, rule(20)).unwrap();
+    ok(run(root, &["sync"]));
+    assert_eq!(fs::read_to_string(&installed).unwrap(), rule(60));
+    assert!(!extra.exists());
+    assert_eq!(ok(run(root, &["sync"])), "Up to date.\n");
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+    fs::write(origin.join(rule_path), rule(30)).unwrap();
+    publish(&origin);
+    ok(run(root, &["sync"]));
+    assert_eq!(fs::read_to_string(&installed).unwrap(), rule(30));
+    assert_eq!(fs::read_to_string(&local).unwrap(), rule(45));
+    drop(owner);
+    assert!(ok(run(root, &["list"])).contains(pack));
+    assert!(!run(root, &["remove", "bank-local"]).status.success());
+    ok(run(root, &["remove", pack]));
+    assert!(!installed.exists());
+    assert!(local.exists());
+    assert!(!root.join(".gnosis").exists());
+    assert!(!root.join("gnosis.lock").exists());
+}
+
+#[test]
+fn no_partial_install_if_a_selection_is_invalid_or_ambiguous() {
+    let source = repo();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    author(source.path(), "alpha");
+    author(source.path(), "beta");
+    fs::write(source.path().join("gnosis/beta/bad.md"), "---\ntype: [").unwrap();
+    publish(source.path());
+    let url = source.path().to_str().unwrap();
+    for args in [
+        vec!["add", url, "alpha", "beta"],
+        vec!["add", url],
+        vec!["add", url, "../alpha"],
+    ] {
+        assert!(!run(root, &args).status.success());
+        assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+    }
+    author(root, "alpha");
+    assert!(!run(root, &["add", url, "alpha"]).status.success());
+    assert!(ok(run(root, &["list"])).contains("local"));
+}
+
+#[test]
+fn lint_standalone_markdown_without_writing_or_fetching() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("lån.md"),
+        "---\ntype: Regel\n---\n[Ukjent](mangler.md)",
+    )
+    .unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&ok(run(root, &["lint", "--json"]))).unwrap();
+    assert_eq!(report["diagnostics"][0]["code"], "okf.unresolved-link");
+    assert_eq!(report["coverage"]["documents"], 1);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    fs::write(root.join("lån.md"), "---\ntype: [").unwrap();
+    assert_eq!(run(root, &["lint"]).status.code(), Some(1));
+    assert_eq!(run(root, &["lint", "missing"]).status.code(), Some(2));
+}

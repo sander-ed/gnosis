@@ -1,25 +1,30 @@
-[package]
-name = "gnosis"
-version = "0.3.3"
-edition = "2024"
-publish = false
-description = "A small, Git-backed OKF package manager"
-license = "MIT"
-repository = "https://github.com/sander-ed/gnosis"
+[workspace]
+members = [
+    "crates/gnosis-core",
+    "crates/gnosis-git",
+    "crates/gnosis-workspace",
+    "crates/gnosis-cli",
+]
+resolver = "3"
 
-[dependencies]
+[workspace.package]
+version = "0.4.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+gnosis-core = { path = "crates/gnosis-core" }
+gnosis-git = { path = "crates/gnosis-git" }
+gnosis-workspace = { path = "crates/gnosis-workspace" }
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
-crossterm = { version = "0.29.0", default-features = false, features = ["events", "windows"] }
-fs2 = "0.4"
+percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
 tempfile = "3"
-toml = "0.9"
+unicode-normalization = "0.1"
 
-# Full-speed optimisation (opt-level 3) with a smaller binary.
 [profile.release]
-lto = true
-codegen-units = 1
+lto = "thin"
 strip = true
-panic = "abort"
