@@ -1,4 +1,4 @@
-# Gnosis 0.4.0 user and contributor guide
+# Gnosis 0.4.1 user and contributor guide
 
 Keep business rules in readable Markdown, distribute them with Git, and
 check a draft before it changes what your team reads. Gnosis can show where
@@ -9,12 +9,10 @@ two passages differ. A business expert decides what should happen.
 The package is `gnosis-pack`. The executable is `gnosis`. The `gnosis`
 package on PyPI is unrelated.
 
-For an unpublished candidate, get the wheel for your platform from the
-maintainer. Pass its HTTPS URL directly to `uv add --dev` or `uv tool install`,
-or run this in a project containing the matching wheel:
+For Apple Silicon Macs, install the release wheel directly from GitHub:
 
 ```sh
-uv add --dev ./gnosis_pack-0.4.0-*.whl
+uv add --dev https://github.com/sander-ed/gnosis/releases/download/v0.4.1/gnosis_pack-0.4.1-py3-none-macosx_11_0_arm64.whl
 uv run gnosis demo
 ```
 
@@ -65,13 +63,13 @@ checkout. The wheel is written to `dist/`.
 
 ## Give an assistant Gnosis context
 
-[gnosis-info](../gnosis/gnosis-info/index.md) is a standalone user guide, separate
-from this project's internal product decisions. It covers the pack and project
+[gnosis-info](../gnosis/gnosis-info/index.md) is the repository's only pack.
+This standalone user guide covers the pack and project
 schemas, how to interview an author, how to interpret comparisons and when to
 pause for independent review or an owner decision.
 
 In this checkout, start at [start-here.md](../gnosis/gnosis-info/start-here.md).
-From another project, once the pack is committed on the source branch:
+From another project:
 
 ```sh
 gnosis add https://github.com/sander-ed/gnosis.git gnosis-info
@@ -130,7 +128,8 @@ Exactly 90 days is not sufficient.
 Commit the `gnosis/` directory and `gnosis.toml`. Each pack targets an
 [OKF 0.3 bundle](https://github.com/open-knowledge-format/open-knowledge-format/blob/527e81aff55992be21507e97004286789126f88c/SPEC.md)
 with a free-text `x-gnosis-owner` in its root index. Names use lowercase
-Unicode words separated by hyphens. Links do not install other packs.
+Unicode words separated by hyphens. Relative Markdown links to sibling
+packs declare [dependencies](#install-and-update-packs).
 The optional concept fields above give comparisons explicit context. Keep
 conditions, units, alternatives and exceptions together in a passage.
 
@@ -163,13 +162,14 @@ root indexes and owner metadata.
 ## Compare a draft
 
 ```sh
-gnosis lint --candidate ./draft.md
-gnosis lint --candidate ./draft.md --replaces bank-risk-default/rules/threshold.md
-gnosis lint --candidate ./draft.md --output llm
-gnosis lint --overlap --pack bank-risk-default --output md
+gnosis check
+gnosis check --candidate ./draft.md
+gnosis check --candidate ./draft.md --replaces bank-risk-default/rules/threshold.md
+gnosis check --candidate ./draft.md --output llm
+gnosis check --pack bank-risk-default --output md
 ```
 
-`lint` and `demo` accept `--output` (`-o`): `human` (default), `md` for
+`lint`, `check` and `demo` accept `--output` (`-o`): `human` (default), `md` for
 Markdown, `json` (also `--json`) for the full versioned report, or `llm` for
 compact JSON evidence without the explanation and action templates. These
 are local renderers of the same Rust rules. No model generates the text.
@@ -190,7 +190,7 @@ index the original file. See the [report guide](../gnosis/gnosis-info/reports.md
 Use a typed Markdown file or an entire bundle for `--candidate`. For a single
 file, `--replaces PACK/PATH.md` resolves links at its proposed location and
 excludes that prior document, not matching text elsewhere. An in-place
-candidate excludes itself. Use `--overlap` to audit installed packs instead.
+candidate excludes itself. Use `gnosis check` to audit installed packs instead.
 Repeat `--pack NAME` to limit the search. Neither mode installs a draft.
 
 **Experimental, nonblocking advice.** Retrieval groups copies by wording and
@@ -224,12 +224,20 @@ Use the ID printed at the start. Evidence is UTF-8 text, up to 16 MiB total.
 
 1. An expert separates intent from implementation and supplies a boundary
    question and expected answer. Ask follow-ups with `--ask`.
-2. An author proposes one new concept. Blocking checks require a revision.
-   Three unsuccessful repair rounds stop the loop.
-3. An independent reader predicts the outcome without seeing the expected
+2. An author proposes one new concept. Ingest first validates the destination
+   pack with the draft and its index entry in place, in memory. Structural
+   or schema errors and empty drafts go to repair **before** any content
+   search. Three unsuccessful repair rounds stop the loop.
+3. A valid draft is compared to all installed packs, including the existing
+   contents of the destination, using the same engine as `gnosis check`.
+   Possible conflicts require a named business expert's answer before review.
+   A changed snapshot requires a fresh answer if conflicts remain. For
+   overlap or duplicates, the reader should request a reference to the
+   authoritative text rather than repeat it.
+4. An independent reader predicts the outcome without seeing the expected
    answer. Use a fresh context and a different reviewer. The CLI checks
    distinct names, not people's identities.
-4. The owner compares the answers and inspects the exact draft. Only
+5. The owner compares the answers and inspects the exact draft. Only
    `gnosis ingest --resume ID --accept TOKEN` writes it into the local pack.
    `--reject` or `--cancel` closes the session without applying it. Changes
    to evidence, policy, pack contents or draft invalidate earlier decisions.
@@ -262,9 +270,33 @@ paths. If a repository imports a pack, installation follows its recorded
 origin to the latest revision of the tracked branch. No fallback to the
 intermediary's copy. A single `gnosis.toml` records sources and revisions.
 
+`add` follows relative Markdown links to files in sibling packs, including
+transitive dependencies. For example, in `gnosis/kundeservice/svar.md`:
+
+```markdown
+Se [returfristen](../returregler/regler/frist.md).
+```
+
+Installing `kundeservice` also installs `returregler` and keeps the link.
+If Git denies access to the dependency's origin or hides the repository,
+the installed copy reads `Se returfristen.` instead. Gnosis does not copy
+the target's contents or modify the author's files. Write labels that
+make sense on their own. An inaccessible explicitly requested pack, a
+missing target in a readable pack, or an invalid pack stops installation.
+
+Access is controlled by the Git repository, not a folder or an owner label.
+Keep restricted packs in separate repositories and **do not commit their
+contents to a more widely readable repository**. A publisher can commit
+the source and pin in `gnosis.toml` without committing the imported files.
+
+`sync` retries links from the original Markdown, restores links when access
+returns, and drops automatically installed packs no longer reachable from
+an explicit import. Use `sync --dry-run` to preview affected packs.
+
 **Imports are replaceable snapshots.** Sync replaces imported files, including
 uncommitted edits and local additions, even if the origin hasn't changed.
-Removal deletes the named import. Neither command removes locally authored
+Removal deletes the named import and its unshared dependencies. A pack
+required by another import cannot be removed. Neither command removes locally authored
 packs. Git cannot recover uncommitted edits overwritten by sync.
 Review upstream changes through the owner's Git workflow.
 
@@ -299,7 +331,7 @@ unresolved links produce warnings. JSON locations use zero-based UTF-8 byte
 ranges with an exclusive end. Exit codes for lint: `0` no blocking findings
 (including limited searches), `1` structural or schema errors, `2` incomplete
 check or nothing to check. This is not a full conformance test. Plain lint
-does not score text. `list`, `show`, `lint` and `ingest` support `--json`.
+does not score text. `list`, `show`, `lint`, `check` and `ingest` support `--json`.
 
 Without a path, `lint` checks each pack separately if `gnosis.toml` exists,
 otherwise the current directory as one bundle. `-C <directory>` selects the

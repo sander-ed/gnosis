@@ -86,7 +86,19 @@ pub struct Comparison {
 /// Compare one candidate returned by retrieval. A shared number, date or
 /// heading alone is not evidence that the passages discuss the same thing.
 pub fn compare(draft: &Passage, other: &Passage) -> Option<Comparison> {
-    let mut comparison = compare_content(draft, other)?;
+    compare_against(draft)(other)
+}
+
+/// Tokenize the query once for all hits in its shortlist.
+pub fn compare_against(draft: &Passage) -> impl Fn(&Passage) -> Option<Comparison> + '_ {
+    let left = tokenize(&draft.text);
+    move |other| {
+        let comparison = compare_content(draft, other, &left)?;
+        Some(apply_context(draft, other, comparison))
+    }
+}
+
+fn apply_context(draft: &Passage, other: &Passage, mut comparison: Comparison) -> Comparison {
     let mut different = false;
     let mut missing = false;
     for (key, label, x, y) in [
@@ -171,10 +183,14 @@ pub fn compare(draft: &Passage, other: &Passage) -> Option<Comparison> {
                 "Ask the owner for current wording before relying on a deprecated passage.".into();
         }
     }
-    Some(comparison)
+    comparison
 }
 
-fn compare_content(draft: &Passage, other: &Passage) -> Option<Comparison> {
+fn compare_content(
+    draft: &Passage,
+    other: &Passage,
+    left: &[wording::Token<'_>],
+) -> Option<Comparison> {
     let same_heading = draft.heading == other.heading;
     if same_heading && draft.text == other.text && draft.kind == other.kind {
         return Some(Comparison {
@@ -185,22 +201,64 @@ fn compare_content(draft: &Passage, other: &Passage) -> Option<Comparison> {
                 .into(),
         });
     }
-    let keyed = draft.subject.is_some()
-        && draft.subject == other.subject
-        && draft.property.is_some()
-        && draft.property == other.property;
-    let (left, right) = (tokenize(&draft.text), tokenize(&other.text));
-    let (mut a, mut b) = (Wording::new(&left), Wording::new(&right));
-    if let Some(opening) = a.opposing_opening(&left, &draft.text, &b) {
+    let right = tokenize(&other.text);
+    let (mut a, mut b) = (Wording::new(left), Wording::new(&right));
+    if let Some(opening) = a.opposing_opening(left, &draft.text, &b) {
         a = opening;
     } else if let Some(opening) = b.opposing_opening(&right, &other.text, &a) {
         b = opening;
     }
+    let paragraph = compare_wording(draft, other, &a, &b, false);
+    if paragraph
+        .as_ref()
+        .is_some_and(|c| c.relation == "possible_conflict")
+    {
+        return paragraph;
+    }
+    let mut xs = wording::sentences(&draft.text, left).peekable();
+    let mut ys = wording::sentences(&other.text, &right).peekable();
+    if xs.peek().is_none_or(|s| s.len() == left.len())
+        && ys.peek().is_none_or(|s| s.len() == right.len())
+    {
+        return paragraph;
+    }
+    let right = ys.map(Wording::new).collect::<Vec<_>>();
+    let mut best = paragraph;
+    for x in xs.map(Wording::new) {
+        for y in &right {
+            if let Some(mut c) = compare_wording(draft, other, &x, y, true) {
+                c.explanation.insert_str(0, "Matching sentences: ");
+                if c.relation == "possible_conflict" {
+                    return Some(c);
+                }
+                best.get_or_insert(c);
+            }
+        }
+    }
+    best
+}
+
+fn compare_wording(
+    draft: &Passage,
+    other: &Passage,
+    a: &Wording<'_>,
+    b: &Wording<'_>,
+    sentence: bool,
+) -> Option<Comparison> {
+    let same_heading = !sentence && draft.heading == other.heading;
+    let keyed = !sentence
+        && draft.subject.is_some()
+        && draft.subject == other.subject
+        && draft.property.is_some()
+        && draft.property == other.property;
     let shared = a.terms.intersection(&b.terms).count();
     let longer = a.terms.len().max(b.terms.len());
     let aligned = a.shape == b.shape;
     let quantities = a.duration.as_ref().zip(b.duration.as_ref());
-    let clause = a.changed_clause(&b);
+    if sentence && (shared < 2 || shared * 2 < longer) {
+        return None;
+    }
+    let clause = a.changed_clause(b);
     let extension =
         clause.is_some() && (a.shape.starts_with(&b.shape) || b.shape.starts_with(&a.shape));
     let heading_anchor = same_heading && !Wording::new(&tokenize(&draft.heading)).terms.is_empty();
@@ -267,14 +325,16 @@ fn compare_content(draft: &Passage, other: &Passage) -> Option<Comparison> {
         if aligned && a.negations + b.negations == 1 {
             triggers.push(Trigger {
                 kind: "negation",
-                candidate: Cue::marker(&draft.text, a.negation),
-                other: Cue::marker(&other.text, b.negation),
+                candidate: Cue::marker(&draft.text, a.negation.clone()),
+                other: Cue::marker(&other.text, b.negation.clone()),
             });
             evidence.push("Otherwise similar wording contains a negation on only one side.".into());
             difference = true;
         }
         if let Some((x, y)) = quantities {
-            if aligned && (x.bound != y.bound || x.seconds != y.seconds) {
+            if (x.bound != y.bound || x.seconds != y.seconds)
+                && (aligned || shared >= 4 && a.reordered_duration(b))
+            {
                 let kind = if x.seconds == y.seconds {
                     "boundary"
                 } else {

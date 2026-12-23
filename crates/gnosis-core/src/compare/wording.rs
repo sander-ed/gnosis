@@ -48,6 +48,21 @@ pub(super) fn tokenize(text: &str) -> Vec<Token<'_>> {
     tokens
 }
 
+pub(super) fn sentences<'a>(
+    text: &'a str,
+    tokens: &'a [Token<'a>],
+) -> impl Iterator<Item = &'a [Token<'a>]> {
+    tokens.chunk_by(move |a, b| {
+        let gap = &text[a.bytes.end..b.bytes.start];
+        !gap.contains(['!', '?'])
+            && (!gap.contains('.')
+                || matches!(
+                    a.word.as_ref(),
+                    "f.eks" | "bl.a" | "e.g" | "i.e" | "dr" | "mr" | "nr"
+                ))
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Bound {
     Value,
@@ -214,9 +229,43 @@ pub(super) struct Wording<'a> {
     pub negation: Option<Range<usize>>,
     pub duration: Option<Duration>,
     starts: Vec<usize>,
+    end: usize,
 }
 
 impl<'a> Wording<'a> {
+    // Keep the action and the time anchor, but allow deadline phrases to move.
+    pub fn reordered_duration(&self, other: &Self) -> bool {
+        if self.negations + other.negations != 0 || self.changed_clause(other).is_some() {
+            return false;
+        }
+        let signature = |w: &Self| {
+            let mut words = w
+                .shape
+                .iter()
+                .copied()
+                .filter_map(|word| match word {
+                    "har" | "innen" | "til" | "å" | "av" | "for" | "dagen" | "ble" => None,
+                    "mottatt" | "mottok" => Some("mottak"),
+                    // A definite noun may repeat the object in a relative clause.
+                    _ if word
+                        .strip_suffix('n')
+                        .is_some_and(|stem| stem.ends_with('e') && w.terms.contains(stem)) =>
+                    {
+                        None
+                    }
+                    _ => Some(word),
+                })
+                .collect::<Vec<_>>();
+            words.sort_unstable();
+            words
+        };
+        signature(self) == signature(other)
+            && self.shape.windows(2).any(|pair| {
+                pair.iter().all(|w| self.terms.contains(w))
+                    && other.shape.windows(2).any(|p| p == pair)
+            })
+    }
+
     pub fn new(tokens: &'a [Token<'_>]) -> Self {
         let words: Vec<_> = tokens
             .iter()
@@ -273,6 +322,7 @@ impl<'a> Wording<'a> {
             terms,
             shape,
             starts,
+            end: tokens.last().map_or(0, |t| t.bytes.end),
             negations,
             negation,
             duration,
@@ -322,7 +372,10 @@ impl<'a> Wording<'a> {
 
     pub fn clause_span(&self, exception: bool, text: &str) -> Option<Range<usize>> {
         let clause = self.clause(exception)?;
-        Some(self.starts[self.shape.len() - clause.len()]..text.len())
+        let punctuation = text[self.end..]
+            .find(char::is_whitespace)
+            .unwrap_or(text.len() - self.end);
+        Some(self.starts[self.shape.len() - clause.len()]..self.end + punctuation)
     }
 
     pub fn changed_clause(&self, other: &Self) -> Option<&'static str> {

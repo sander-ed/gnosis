@@ -12,20 +12,17 @@ The preview wheel targets Apple Silicon Macs. [uv](https://docs.astral.sh/uv/)
 installs it without a Rust toolchain or repository checkout. Linux is tested
 in CI but has no distribution yet.
 
-For an unpublished build, replace `gnosis-pack` below with the
-[URL or path to your platform's wheel](docs/usage.md#install-with-uv).
-
-Add Gnosis to a project:
+Add the v0.4.1 release to a project:
 
 ```sh
-uv add --dev gnosis-pack
+uv add --dev https://github.com/sander-ed/gnosis/releases/download/v0.4.1/gnosis_pack-0.4.1-py3-none-macosx_11_0_arm64.whl
 uv run gnosis demo
 ```
 
 Or install it as a standalone tool:
 
 ```sh
-uv tool install gnosis-pack
+uv tool install https://github.com/sander-ed/gnosis/releases/download/v0.4.1/gnosis_pack-0.4.1-py3-none-macosx_11_0_arm64.whl
 gnosis demo
 ```
 
@@ -53,10 +50,10 @@ it from `index.md`. You can edit the Markdown directly.
 ```sh
 gnosis new billing rules/archive --body "Keep invoices for more than 90 days."
 gnosis lint
-gnosis lint --overlap
+gnosis check
 ```
 
-Plain `lint` passes: both files are valid. `--overlap` compares their wording
+`gnosis lint` passes: both files are valid. `gnosis check` compares their wording
 and highlights the difference:
 
 ```text
@@ -74,7 +71,7 @@ assuming both rules apply. Findings are suggestions, not lint errors.
 
 ```sh
 cp gnosis/billing/rules/retention.md draft.md
-gnosis lint --candidate draft.md
+gnosis check --candidate draft.md
 ```
 
 The copy shows up as a `duplicate`. Change `90` to `60` in `draft.md` and
@@ -86,7 +83,7 @@ Once the owner confirms the rule, [share the pack through Git](docs/usage.md#ins
 
 ### How overlap detection works
 
-By default, `gnosis lint --overlap` compares all installed packs and all
+By default, `gnosis check` compares all installed packs and all
 concept types, including custom types. A `Rule` can conflict with a
 `Reference`. An `Observation` compared with a `Rule` is reported separately:
 what a system does isn't necessarily what it should do.
@@ -94,8 +91,10 @@ what a system does isn't necessarily what it should do.
 The Rust core parses Markdown with `pulldown-cmark` and YAML frontmatter
 with `serde_yaml_ng`. It compares passages, not whole files. A local index
 finds exact copies, ranks shared terms with BM25 (headings count twice),
-and looks up matching subject and property labels. Rules then check for
-differences in quantities, boundaries, negation and scope.
+and looks up matching subject and property labels. For each retrieved pair,
+Gnosis checks both the full passages and individual sentences, so surrounding
+instructions need not hide a changed deadline. It reports one finding per
+pair, preferring a possible conflict over a wording overlap.
 
 No embeddings, LLM or network service are involved. Search is bounded and
 can miss matches, especially when several conditions change at once.

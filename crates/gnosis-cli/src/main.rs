@@ -74,12 +74,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Check structure and links; optionally compare passage wording.
+    /// Validate pack structure, metadata, schema and links.
     Lint(Lint),
+    /// Compare content across packs for duplicates, overlap and possible conflicts.
+    Check(Check),
     #[cfg(feature = "ingest")]
     /// Turn local evidence into a draft with expert review and owner approval.
     Ingest(ingest::Args),
-    /// Import packs from Git. Omit names to choose interactively.
+    /// Import packs and their dependencies from Git. Omit names to choose interactively.
     Add {
         repository: String,
         packs: Vec<String>,
@@ -92,7 +94,7 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Delete an import and its local edits. Never removes authored packs.
+    /// Delete an import and its unshared dependencies, including local edits.
     Remove { name: String },
     /// Restore an interrupted workspace transaction when its files are unambiguous.
     Recover,
@@ -103,17 +105,8 @@ enum Command {
 #[derive(clap::Args)]
 struct Lint {
     /// Inspect a standalone bundle without applying workspace policy.
-    #[arg(conflicts_with_all = ["candidate", "overlap", "pack"])]
+    #[arg(conflicts_with = "pack")]
     path: Option<PathBuf>,
-    /// Compare a draft .md file or bundle against installed packs, without installing it.
-    #[arg(long, value_name = "PATH", conflicts_with = "overlap")]
-    candidate: Option<PathBuf>,
-    /// Exclude a draft's previous version, not equal text in other documents.
-    #[arg(long, requires = "candidate", value_name = "PACK/PATH.md")]
-    replaces: Option<String>,
-    /// Look for duplicate wording and possible conflicts in installed packs.
-    #[arg(long)]
-    overlap: bool,
     /// Limit workspace checks to named packs (repeatable), keeping project policy.
     #[arg(long, value_name = "NAME")]
     pack: Vec<String>,
@@ -121,33 +114,47 @@ struct Lint {
     report: ReportOptions,
 }
 
+#[derive(clap::Args)]
+struct Check {
+    /// Compare a draft .md file or bundle against installed packs instead.
+    #[arg(long, value_name = "PATH")]
+    candidate: Option<PathBuf>,
+    /// Exclude a draft's previous version, not equal text in other documents.
+    #[arg(long, requires = "candidate", value_name = "PACK/PATH.md")]
+    replaces: Option<String>,
+    /// Limit comparisons to named packs (repeatable).
+    #[arg(long, value_name = "NAME")]
+    pack: Vec<String>,
+    #[command(flatten)]
+    report: ReportOptions,
+}
+
 fn lint(root: &Path, mut args: Lint, ui: Ui) -> Result<ExitCode> {
-    let analysis = args.candidate.is_some() || args.overlap;
-    let report = if analysis {
-        workspace::analyze(
-            root,
-            args.candidate.as_deref(),
-            &args.pack,
-            args.replaces.as_deref(),
-        )?
+    args.pack.sort();
+    args.pack.dedup();
+    let (documents, diagnostics) = if args.pack.is_empty() {
+        workspace::lint(root, args.path)?
     } else {
-        args.pack.sort();
-        args.pack.dedup();
-        let (documents, diagnostics) = if args.pack.is_empty() {
-            workspace::lint(root, args.path)?
-        } else {
-            workspace::lint_packs(root, &args.pack)?
-        };
-        workspace::DraftCheck {
-            diagnostics,
-            coverage: workspace::Coverage {
-                packs: args.pack,
-                documents,
-                ..Default::default()
-            },
-            ..Default::default()
-        }
+        workspace::lint_packs(root, &args.pack)?
     };
+    let report = workspace::DraftCheck {
+        diagnostics,
+        coverage: workspace::Coverage {
+            packs: args.pack,
+            documents,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    render_report(report, args.report.format(), ui, false)
+}
+
+fn render_report(
+    report: workspace::DraftCheck,
+    format: Format,
+    ui: Ui,
+    analysis: bool,
+) -> Result<ExitCode> {
     let count = report.coverage.documents;
     let (outcome, code) = if report
         .diagnostics
@@ -164,7 +171,6 @@ fn lint(root: &Path, mut args: Lint, ui: Ui) -> Result<ExitCode> {
     } else {
         ("passed", 0)
     };
-    let format = args.report.format();
     if matches!(format, Format::Json | Format::Llm) {
         let complete =
             count != 0 && (!analysis || report.coverage.queries != 0) && !report.truncated;
@@ -234,7 +240,7 @@ fn demo(ui: Ui, format: Format) -> Result<()> {
             println!("{}", ui.paint("2", &format!("$ gnosis {example}")));
         }
         let mut child = std::process::Command::new(std::env::current_exe()?);
-        if !human && args[0] != "lint" {
+        if !human && args[0] != "check" {
             child.stdout(std::process::Stdio::null());
         }
         let status = child
@@ -264,10 +270,10 @@ fn demo(ui: Ui, format: Format) -> Result<()> {
     )?;
     std::fs::write(dir.path().join("draft.md"), draft)?;
     if human {
-        run(&["lint", "--candidate", "draft.md"])
+        run(&["check", "--candidate", "draft.md"])
     } else {
         run(&[
-            "lint",
+            "check",
             "--candidate",
             "draft.md",
             "--output",
@@ -343,6 +349,15 @@ fn run(cli: Cli, ui: Ui) -> Result<ExitCode> {
             }
         }
         Command::Lint(args) => return lint(root, args, ui),
+        Command::Check(args) => {
+            let report = workspace::analyze(
+                root,
+                args.candidate.as_deref(),
+                &args.pack,
+                args.replaces.as_deref(),
+            )?;
+            return render_report(report, args.report.format(), ui, true);
+        }
         #[cfg(feature = "ingest")]
         Command::Ingest(args) => return ingest::run(root, args, ui.0),
         Command::Add {
@@ -376,7 +391,7 @@ fn run(cli: Cli, ui: Ui) -> Result<ExitCode> {
                 ui.done("Up to date.");
             } else if dry_run {
                 println!(
-                    "Would replace {} including local edits. Nothing changed.",
+                    "Would install, replace or remove {} including local edits. Nothing changed.",
                     changed.join(", ")
                 );
             } else {
@@ -404,18 +419,20 @@ fn main() -> ExitCode {
     let stderr = Ui(ui::color(cli.color, io::stderr().is_terminal()));
     let format = match &cli.command {
         Some(Command::Lint(args)) => args.report.format(),
+        Some(Command::Check(args)) => args.report.format(),
         Some(Command::Demo(options)) => options.format(),
         _ => Format::Human,
     };
     let operation = match &cli.command {
-        Some(Command::Lint(_) | Command::Demo(_)) if format != Format::Human => Some("lint"),
+        Some(Command::Lint(_)) if format != Format::Human => Some("lint"),
+        Some(Command::Check(_) | Command::Demo(_)) if format != Format::Human => Some("check"),
         Some(Command::Show { json: true, .. }) => Some("show"),
         Some(Command::List { json: true }) => Some("list"),
         _ => None,
     };
     run(cli, stdout).unwrap_or_else(|error| {
         if format == Format::Md {
-            println!("# Gnosis lint: incomplete\n\n{}", report::markdown(&format!("{error:#}")));
+            println!("# Gnosis {}: incomplete\n\n{}", operation.unwrap_or("lint"), report::markdown(&format!("{error:#}")));
         } else if let Some(operation) = operation {
             println!("{}", json!({
                 "operation":operation, "schema_version":1, "outcome":"incomplete",

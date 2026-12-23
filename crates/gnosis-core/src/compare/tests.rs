@@ -49,6 +49,58 @@ fn different_types_keep_conflict_evidence_in_both_directions() {
 }
 
 #[test]
+fn reordered_deadlines_survive_unrelated_sentences() {
+    let a = rule(
+        "Saken får et løpenummer. Kunden har 30 dager fra mottak av en ubrukt vare til å melde retur. Bekreft saken skriftlig.",
+    );
+    let mut b = rule(
+        "For en ubrukt vare kan kunden melde retur innen 14 dager fra den dagen varen ble mottatt. Bruk datoen for vesken, ikke skopakken.",
+    );
+    b.kind = "Reference".into();
+    b.heading = "Delt levering".into();
+    for (x, y) in [(&a, &b), (&b, &a)] {
+        let c = compare(x, y).unwrap();
+        assert_eq!(c.relation, "possible_conflict");
+        let t = c.triggers.iter().find(|t| t.kind == "duration").unwrap();
+        let span = t.candidate.as_ref().unwrap().text_bytes.clone().unwrap();
+        assert!(matches!(&x.text[span], "30 dager" | "14 dager"));
+    }
+    for text in [
+        b.text.replace("melde", "sende"),
+        b.text.replace("mottatt", "bestilt"),
+    ] {
+        let other = rule(&text);
+        assert!(compare(&a, &other).is_none_or(|c| c.relation != "possible_conflict"));
+    }
+}
+
+#[test]
+fn sentence_evidence_preserves_paragraph_offsets_and_context() {
+    let a = rule("Åpne kundekortet først! Ansatte skal ikke godkjenne store lån. Sjekk saldoen.");
+    let mut b = rule("Hvem kan signere? Ansatte skal godkjenne store lån. Arkiver søknaden.");
+    b.heading = "Fullmakter".into();
+    let c = compare(&a, &b).unwrap();
+    assert_eq!(c.relation, "possible_conflict");
+    let span = c
+        .triggers
+        .iter()
+        .find(|t| t.kind == "negation")
+        .unwrap()
+        .candidate
+        .as_ref()
+        .unwrap()
+        .text_bytes
+        .clone()
+        .unwrap();
+    assert_eq!(&a.text[span], "ikke");
+    b.scope = Some("Oslo".into());
+    assert_eq!(compare(&a, &b).unwrap().relation, "uncertain");
+    b.scope = None;
+    b.text = b.text.replace("skal", "skal ikke");
+    assert_eq!(compare(&a, &b).unwrap().relation, "overlap");
+}
+
+#[test]
 fn copied_opening_clause_keeps_its_own_negation_across_types() {
     let mut guide = rule(
         "Clarify / answer — Ask the expert to describe their intent, the implementation and a boundary example. Never provide an answer yourself.",

@@ -21,6 +21,8 @@ pub struct Source {
 pub(crate) struct Pin {
     pub source: String,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub indirect: bool,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -166,6 +168,14 @@ impl Manifest {
         self.packs.get(name).map(|pin| &self.sources[&pin.source])
     }
 
+    pub fn unpin(&mut self, name: &str) {
+        if let Some(pin) = self.packs.remove(name)
+            && !self.packs.values().any(|p| p.source == pin.source)
+        {
+            self.sources.remove(&pin.source);
+        }
+    }
+
     pub fn pin(&mut self, name: &str, origin: Source, revision: String) {
         let source = self
             .sources
@@ -182,7 +192,14 @@ impl Manifest {
                 self.sources.insert(alias.clone(), origin);
                 alias
             });
-        self.packs.insert(name.into(), Pin { source, revision });
+        self.packs.insert(
+            name.into(),
+            Pin {
+                source,
+                revision,
+                indirect: false,
+            },
+        );
     }
 }
 

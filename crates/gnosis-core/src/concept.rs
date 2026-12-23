@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use percent_encoding::{CONTROLS, utf8_percent_encode};
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
 use serde_yaml_ng::{Mapping, Value};
 
@@ -50,6 +50,80 @@ pub struct Reference {
     pub from: String,
     pub relation: &'static str,
     pub to: String,
+}
+
+pub struct PackLink {
+    pub pack: String,
+    pub target: String,
+    pub span: std::ops::Range<usize>,
+    pub label: String,
+}
+
+/// Resolve relative Markdown links in the virtual directory containing all packs.
+pub fn pack_links(pack: &str, path: &str, bytes: &[u8]) -> Result<Vec<PackLink>, Diagnostic> {
+    let doc = parse(path, bytes)?;
+    let source = format!("{pack}/{path}");
+    let mut links = Vec::new();
+    let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES;
+    let parser = Parser::new_ext(doc.body, options);
+    let definitions = parser
+        .reference_definitions()
+        .iter()
+        .map(|(id, def)| (id.to_owned(), def.span.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut events = parser.into_offset_iter();
+    while let Some((event, span)) = events.next() {
+        let Event::Start(Tag::Link { dest_url, id, .. }) = event else {
+            continue;
+        };
+        if dest_url.starts_with('/') {
+            continue;
+        }
+        let Some(resolved) = paths::resolve(&source, &dest_url, false, &|_| false) else {
+            continue;
+        };
+        let Some((name, target)) = resolved.split_once('/') else {
+            continue;
+        };
+        if pack == name {
+            continue;
+        }
+        let mut label = String::new();
+        for (inner, _) in events.by_ref() {
+            match inner {
+                Event::End(TagEnd::Link) => break,
+                Event::Text(text) | Event::Code(text) => {
+                    for c in text.chars() {
+                        if "\\[]<>`*_".contains(c) {
+                            label.push('\\');
+                        }
+                        label.push(c);
+                    }
+                }
+                Event::SoftBreak | Event::HardBreak => label.push(' '),
+                _ => {}
+            }
+        }
+        if !id.is_empty()
+            && let Some(def) = definitions.get(id.as_ref())
+        {
+            links.push(PackLink {
+                pack: name.into(),
+                target: target.into(),
+                span: doc.offset + def.start..doc.offset + def.end,
+                label: String::new(),
+            });
+        }
+        links.push(PackLink {
+            pack: name.into(),
+            target: target.into(),
+            span: doc.offset + span.start..doc.offset + span.end,
+            label,
+        });
+    }
+    links.sort_by_key(|link| link.span.start);
+    links.dedup_by_key(|link| link.span.start);
+    Ok(links)
 }
 
 /// Only declared relations count as lineage. Never follow a URL or infer

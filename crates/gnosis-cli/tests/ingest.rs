@@ -84,18 +84,42 @@ fn propose(root: &Path, start: &Value) -> Value {
 }
 
 fn review(root: &Path, request: &Value) -> Value {
+    assert_eq!(request["stage"], "answer");
+    assert!(request["question"].as_str().unwrap().contains("conflict"));
+    assert!(request["accept_token"].is_null());
+    let request = submit(
+        root,
+        request,
+        json!({"action":"answer","expert":"Ada","answer":"The 60-day rule covers a different period. The new 90-day rule applies here."}),
+    );
     assert_eq!(request["stage"], "review");
     assert!(request.get("sources").is_none());
     assert!(request.get("clarification").is_none());
     assert!(request["accept_token"].is_null());
     submit(
         root,
-        request,
+        &request,
         json!({
             "action":"review", "reviewer":"Lee", "outcome":"No default.",
             "reasoning":"Requires more than 90, unlike the reference pack.", "verdict":"pass"
         }),
     )
+}
+
+#[test]
+fn overlap_is_visible_to_the_reader_without_requiring_a_conflict_answer() {
+    let fixture = project();
+    let root = fixture.path().join("project");
+    fs::write(
+        root.join("gnosis/reference/default.md"),
+        "---\ntype: Reference\n---\n# Guidance\n\nRetail loans default after more than 90 days.\n",
+    )
+    .unwrap();
+    let request = propose(&root, &start(&root));
+    assert_eq!(request["stage"], "review");
+    assert_eq!(request["check"]["findings"][0]["relation"], "overlap");
+    assert!(request["question"].is_null());
+    assert!(request["accept_token"].is_null());
 }
 
 #[test]
@@ -116,6 +140,9 @@ fn guided_file_handoff_rechecks_policy_and_local_packs_before_owner_publish() {
     );
     let repair = propose(&root, &clarified);
     assert_eq!(repair["stage"], "repair");
+    assert_eq!(repair["check"]["coverage"]["queries"], 0);
+    assert!(repair["check"]["findings"].as_array().unwrap().is_empty());
+    assert!(!fixture.path().join("cache").exists());
     assert_eq!(
         repair["check"]["diagnostics"][0]["code"],
         "schema.missing-field"
@@ -159,7 +186,7 @@ fn guided_file_handoff_rechecks_policy_and_local_packs_before_owner_publish() {
     let handoff: Value =
         serde_json::from_slice(&fs::read(owner["request_file"].as_str().unwrap()).unwrap())
             .unwrap();
-    assert_eq!(handoff["stage"], "review");
+    assert_eq!(handoff["stage"], "answer");
     assert!(handoff["accept_token"].is_null());
     let next = ingest(&root, &["--resume", id], true);
     let decision = review(&root, &next);

@@ -89,16 +89,17 @@ fn catalog(
     selected: &[String],
     audit: bool,
     report: &mut DraftCheck,
-) -> Result<(search::Index, Manifest, blake3::Hasher)> {
-    let (manifest, raw) = Manifest::read(root)?;
-    let packs = selected_packs(root, &manifest, selected)?;
+    manifest: &Manifest,
+    raw: Option<&[u8]>,
+) -> Result<(search::Index, blake3::Hasher)> {
+    let packs = selected_packs(root, manifest, selected)?;
     ensure!(
         !packs.is_empty(),
         "no packs to compare; start with `gnosis create`"
     );
     let mut hash = blake3::Hasher::new();
     hash_part(&mut hash, cache::VERSION.as_bytes());
-    hash_part(&mut hash, raw.as_deref().unwrap_or_default());
+    hash_part(&mut hash, raw.unwrap_or_default());
     let location = cache::location(root, selected);
     let mut data = location
         .as_deref()
@@ -179,7 +180,7 @@ fn catalog(
         // Read-only or full cache storage must never block analysis.
         let _ = data.save(&path);
     }
-    Ok((data.index, manifest, hash))
+    Ok((data.index, hash))
 }
 
 fn compare_draft(report: &mut DraftCheck, index: &search::Index, units: &[Passage]) {
@@ -199,10 +200,14 @@ fn compare_all<'a>(
         report.coverage.queries += 1;
         report.coverage.postings_visited += result.postings_visited;
         report.truncated |= result.truncated;
+        if result.hits.is_empty() {
+            continue;
+        }
+        let compare_hit = compare::compare_against(draft);
         for hit in result.hits {
             let other = hit.passage;
             report.coverage.compared += 1;
-            let Some(c) = compare::compare(draft, other) else {
+            let Some(c) = compare_hit(other) else {
                 continue;
             };
             if audit {
@@ -310,7 +315,15 @@ pub fn analyze(
     replaces: Option<&str>,
 ) -> Result<DraftCheck> {
     let mut report = DraftCheck::default();
-    let (mut index, manifest, mut hash) = catalog(root, packs, candidate.is_none(), &mut report)?;
+    let (manifest, raw) = Manifest::read(root)?;
+    let (mut index, mut hash) = catalog(
+        root,
+        packs,
+        candidate.is_none(),
+        &mut report,
+        &manifest,
+        raw.as_deref(),
+    )?;
     if let Some(path) = candidate {
         let input = root.join(path);
         let meta = input
@@ -407,8 +420,8 @@ fn no_content(path: &str) -> Diagnostic {
 
 pub fn check_draft(root: &Path, pack: &str, relative: &str, bytes: &[u8]) -> Result<DraftCheck> {
     let mut report = DraftCheck::default();
-    let (index, manifest, mut hash) = catalog(root, &[], false, &mut report)?;
     let addition = Addition::prepare(root, pack, relative, bytes)?;
+    let (manifest, raw) = Manifest::read(root)?;
     let after = addition.change.after.as_ref().unwrap();
     let prefix = format!("gnosis/{pack}/");
     let id = format!("{prefix}{relative}");
@@ -417,6 +430,20 @@ pub fn check_draft(root: &Path, pack: &str, relative: &str, bytes: &[u8]) -> Res
     if units.is_empty() {
         report.diagnostics.push(no_content(&id));
     }
+    if report
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error)
+    {
+        let mut hash = blake3::Hasher::new();
+        hash_part(&mut hash, raw.as_deref().unwrap_or_default());
+        hash_part(&mut hash, id.as_bytes());
+        hash_part(&mut hash, bytes);
+        hash_part(&mut hash, &bincode::serialize(&report.diagnostics)?);
+        report.snapshot = hash.finalize().to_string();
+        return Ok(report);
+    }
+    let (index, mut hash) = catalog(root, &[], false, &mut report, &manifest, raw.as_deref())?;
     compare_draft(&mut report, &index, &units);
     hash_part(&mut hash, id.as_bytes());
     hash_part(&mut hash, bytes);

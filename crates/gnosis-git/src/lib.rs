@@ -9,6 +9,15 @@ use tempfile::TempDir;
 const FILE_LIMIT: usize = 16 * 1024 * 1024;
 const PACK_LIMIT: usize = 256 * 1024 * 1024;
 
+#[derive(Debug)]
+pub struct AccessDenied;
+
+impl std::fmt::Display for AccessDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("repository access denied or unavailable")
+    }
+}
+
 pub fn validate_repository(repository: &str) -> Result<()> {
     ensure!(
         !repository.chars().any(char::is_control),
@@ -148,7 +157,28 @@ impl Snapshot {
             .strip_prefix(r"\\?\")
             .filter(|path| cfg!(windows) && Path::new(path).is_absolute())
             .unwrap_or(repository);
-        output(clone.args(["--", source, "."]), 8192).context("fetching Git repository")?;
+        clone.env("LC_ALL", "C");
+        if let Err(error) = output(clone.args(["--", source, "."]), 8192) {
+            // Private Git hosts may conceal repository existence with a 404.
+            let message = error.to_string().to_ascii_lowercase();
+            if [
+                "permission denied",
+                "authentication failed",
+                "could not read username",
+                "repository not found",
+                "returned error: 403",
+                "returned error: 401",
+                "returned error: 404",
+                "access denied",
+            ]
+            .iter()
+            .any(|signal| message.contains(signal))
+                || (Path::new(repository).is_absolute() && message.contains("does not exist"))
+            {
+                return Err(error.context(AccessDenied));
+            }
+            return Err(error.context("fetching Git repository"));
+        }
 
         let local = |args: &[&str], limit| {
             output(

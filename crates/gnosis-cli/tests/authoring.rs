@@ -112,7 +112,7 @@ fn broken_workspace_indexes_block_audits_but_not_standalone_okf() {
         if missing {
             fs::remove_file(&index).unwrap();
         }
-        for args in [vec!["lint", "--json"], vec!["lint", "--overlap", "--json"]] {
+        for args in [["lint", "--json"], ["check", "--json"]] {
             let report: Value = serde_json::from_str(&run(root, &args, 1)).unwrap();
             assert_eq!(report["diagnostics"][0]["code"], "pack.invalid-index");
             assert_eq!(report["diagnostics"][0]["path"], "gnosis/risk/index.md");
@@ -128,7 +128,7 @@ fn large_markdown_is_rejected_before_it_can_enter_the_index() {
     project(root);
     let file = fs::File::create(root.join("gnosis/risk/oversized.md")).unwrap();
     file.set_len(16 * 1024 * 1024 + 1).unwrap();
-    for args in [vec!["lint", "--json"], vec!["lint", "--overlap", "--json"]] {
+    for args in [["lint", "--json"], ["check", "--json"]] {
         let report: Value = serde_json::from_str(&run(root, &args, 2)).unwrap();
         assert!(report["error"].as_str().unwrap().contains("16 MiB"));
         assert_eq!(report["coverage"]["complete"], false);
@@ -147,7 +147,7 @@ fn candidate_reuses_unchanged_documents_and_recovers_from_cache_loss() {
     let check = || -> Value {
         serde_json::from_str(&run(
             root,
-            &["lint", "--candidate", "draft.md", "--json"],
+            &["check", "--candidate", "draft.md", "--json"],
             0,
         ))
         .unwrap()
@@ -194,7 +194,7 @@ fn replacement_resolves_links_in_the_destination_and_demo_does_not_edit_it() {
     )
     .unwrap();
     let args = [
-        "lint",
+        "check",
         "--candidate",
         "draft.md",
         "--replaces",
@@ -222,7 +222,7 @@ fn demo_exports_the_same_evidence_without_terminal_or_setup_noise() {
     let root = dir.path();
     let export = |format| run(root, &["--color", "always", "demo", "-o", format], 0);
     let md = export("md");
-    assert!(md.starts_with("# Gnosis lint: review"));
+    assert!(md.starts_with("# Gnosis check: review"));
     assert!(md.contains("**boundary**") && md.contains("[at least 90 days]"));
     assert!(!md.contains('\x1b') && !md.contains("Only the draft"));
     let full: Value = serde_json::from_str(&export("json")).unwrap();
@@ -263,7 +263,7 @@ fn long_unicode_passages_highlight_late_cues_in_text_not_markdown_bytes() {
     let check = |format| {
         run(
             root,
-            &["lint", "--candidate", "draft.md", "--output", format],
+            &["check", "--candidate", "draft.md", "--output", format],
             0,
         )
     };
@@ -271,7 +271,7 @@ fn long_unicode_passages_highlight_late_cues_in_text_not_markdown_bytes() {
     assert!(human.contains("[at least 90 days]") && !human.contains('\x1b'));
     let colored = run(
         root,
-        &["lint", "--candidate", "draft.md", "--color", "always"],
+        &["check", "--candidate", "draft.md", "--color", "always"],
         0,
     );
     assert!(colored.contains("\x1b[1;36m[at least 90 days]") && !colored.contains("\x1b[31m"));
@@ -299,13 +299,17 @@ fn exported_reports_preserve_diagnostics_limits_and_incomplete_checks() {
     .unwrap();
     let md = run(root, &["lint", "-o", "md"], 1);
     assert!(md.contains("lint: failed") && md.contains("schema.missing-field"));
-    let llm = run(root, &["lint", "--candidate", "missing.md", "-o", "llm"], 2);
+    let llm = run(
+        root,
+        &["check", "--candidate", "missing.md", "-o", "llm"],
+        2,
+    );
     let missing: Value = serde_json::from_str(&llm).unwrap();
     assert_eq!(missing["outcome"], "incomplete");
     assert_eq!(missing["coverage"]["complete"], false);
     assert!(
-        run(root, &["lint", "--candidate", "missing.md", "-o", "md"], 2)
-            .contains("lint: incomplete")
+        run(root, &["check", "--candidate", "missing.md", "-o", "md"], 2)
+            .contains("check: incomplete")
     );
     let rules = (1..=40)
         .map(|n| format!("Keep account records for {n} days.\n\n"))
@@ -320,7 +324,7 @@ fn exported_reports_preserve_diagnostics_limits_and_incomplete_checks() {
         "---\ntype: Rule\nowner: Risk\n---\nKeep account records for 60 days.",
     )
     .unwrap();
-    let check = |format| run(root, &["lint", "--candidate", "draft.md", "-o", format], 0);
+    let check = |format| run(root, &["check", "--candidate", "draft.md", "-o", format], 0);
     let cold = check("llm");
     assert_eq!(cold, check("llm"));
     let limited: Value = serde_json::from_str(&cold).unwrap();
@@ -339,7 +343,7 @@ fn exclusion_is_by_document_not_wording_and_suggestions_are_nonblocking() {
     fs::copy(rules.join("retention.md"), rules.join("copy.md")).unwrap();
     fs::copy(rules.join("retention.md"), root.join("draft.md")).unwrap();
     let args = [
-        "lint",
+        "check",
         "--candidate",
         "draft.md",
         "--replaces",
@@ -347,22 +351,28 @@ fn exclusion_is_by_document_not_wording_and_suggestions_are_nonblocking() {
         "--json",
     ];
     let check: Value = serde_json::from_str(&run(root, &args, 0)).unwrap();
+    assert_eq!(check["operation"], "check");
     assert_eq!(
         check["findings"][0]["other"]["path"],
         "gnosis/risk/rules/copy.md"
     );
     assert_eq!(check["findings"][0]["copies"], 1);
+    let lint: Value = serde_json::from_str(&run(root, &["lint", "--json"], 0)).unwrap();
+    assert_eq!(lint["operation"], "lint");
+    assert!(lint.get("findings").is_none());
     let audit: Value =
-        serde_json::from_str(&run(root, &["lint", "--overlap", "--json"], 0)).unwrap();
+        serde_json::from_str(&run(root, &["check", "--pack", "risk", "--json"], 0)).unwrap();
+    assert_eq!(audit["operation"], "check");
     assert_eq!(audit["findings"].as_array().unwrap().len(), 1);
     fs::write(root.join("draft.md"), "just a note").unwrap();
     let invalid: Value = serde_json::from_str(&run(root, &args, 1)).unwrap();
     assert_eq!(invalid["outcome"], "failed");
     let missing: Value = serde_json::from_str(&run(
         root,
-        &["lint", "--candidate", "missing.md", "--json"],
+        &["check", "--candidate", "missing.md", "--json"],
         2,
     ))
     .unwrap();
+    assert_eq!(missing["operation"], "check");
     assert_eq!(missing["coverage"]["complete"], false);
 }

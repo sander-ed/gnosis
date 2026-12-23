@@ -32,6 +32,7 @@ fn respond(s: &mut Session, response: Value, blocked: bool) {
         Ok(Check {
             snapshot: "v1".into(),
             blocked,
+            conflicts: false,
         })
     })
     .unwrap();
@@ -70,12 +71,14 @@ fn replay_binds_review_and_acceptance_to_one_checked_revision() {
     assert_eq!(token, replay().token().unwrap());
     assert!(s.refresh(Check {
         snapshot: "v2".into(),
-        blocked: false
+        blocked: false,
+        conflicts: false,
     }));
     assert_eq!(s.stage(), Stage::Review);
     s.refresh(Check {
         snapshot: "v1".into(),
         blocked: false,
+        conflicts: false,
     });
     respond(&mut s, review("Fresh reader", "pass"), false);
     assert!(s.accept(&token, |_| unreachable!()).is_err());

@@ -45,10 +45,11 @@ pub struct Proposal {
     pub body: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub snapshot: String,
     pub blocked: bool,
+    pub conflicts: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -56,6 +57,7 @@ pub struct Draft {
     pub path: String,
     pub markdown: String,
     pub check: Check,
+    conflicts_answered: bool,
     answers: usize,
 }
 
@@ -160,11 +162,20 @@ impl Session {
         self.closed.is_some()
     }
 
+    pub fn pending_question(&self) -> Option<&str> {
+        if let Some(question) = &self.question {
+            return Some(question);
+        }
+        let draft = self.draft.as_ref()?;
+        (draft.check.conflicts && !draft.check.blocked && !draft.conflicts_answered)
+            .then_some("For each possible conflict shown, which rule applies, to whom and from when? Explain whether the draft needs revision.")
+    }
+
     pub fn stage(&self) -> Stage {
         if let Some(end) = self.closed {
             return end;
         }
-        if self.question.is_some() {
+        if self.pending_question().is_some() {
             return Stage::Answer;
         }
         if self.clarification.is_none() {
@@ -214,7 +225,7 @@ impl Session {
 
     pub fn ask(&mut self, question: String) -> Result<()> {
         ensure!(
-            self.closed.is_none() && self.question.is_none(),
+            self.closed.is_none() && self.pending_question().is_none(),
             "cannot ask another question now"
         );
         required(&[&question])?;
@@ -245,8 +256,14 @@ impl Session {
             }
             (Stage::Answer, Response::Answer { expert, answer }) => {
                 required(&[&expert, &answer])?;
+                let question = self.pending_question().unwrap().to_owned();
+                if self.question.take().is_none() {
+                    let draft = self.draft.as_mut().unwrap();
+                    draft.conflicts_answered = true;
+                    draft.answers += 1;
+                }
                 self.exchanges.push(Exchange {
-                    question: self.question.take().unwrap(),
+                    question,
                     expert,
                     answer,
                 });
@@ -271,6 +288,7 @@ impl Session {
                     path: p.path,
                     markdown,
                     check,
+                    conflicts_answered: false,
                     answers: self.exchanges.len(),
                 });
                 self.authors.push(p.author);
@@ -307,9 +325,10 @@ impl Session {
     pub fn refresh(&mut self, check: Check) -> bool {
         if self.closed.is_none()
             && let Some(draft) = &mut self.draft
-            && (check.snapshot != draft.check.snapshot || check.blocked != draft.check.blocked)
+            && check != draft.check
         {
             draft.check = check;
+            draft.conflicts_answered = false;
             if self.review.as_ref().is_some_and(|r| r.verdict == "pass") {
                 self.review = None;
             }

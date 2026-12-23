@@ -1,3 +1,6 @@
 [sources]
 
 [packs]
+
+[schema.Reference]
+fields = ["title", "status", "sources"]

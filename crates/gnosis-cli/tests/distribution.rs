@@ -69,6 +69,147 @@ fn rule(days: u32) -> String {
 }
 
 #[test]
+fn sibling_links_install_transitive_packs_once_and_sync_new_dependencies() {
+    let source = repo();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    let src = source.path();
+    for name in ["service", "returns", "shipping", "unrelated"] {
+        author(src, name);
+    }
+    fs::create_dir(src.join("gnosis/service/guides")).unwrap();
+    let guide = "gnosis/service/guides/help.md";
+    let link = "---\ntype: Reference\n---\nSee [returns](../../returns/rule.md#deadline).";
+    fs::write(src.join(guide), link).unwrap();
+    fs::write(src.join("gnosis/returns/rule.md"), rule(30)).unwrap();
+    publish(src);
+    ok(run(root, &["add", src.to_str().unwrap(), "service"]));
+    assert_eq!(fs::read_to_string(root.join(guide)).unwrap(), link);
+    assert!(root.join("gnosis/returns/rule.md").exists());
+    assert!(!root.join("gnosis/unrelated").exists());
+    assert!(!run(root, &["remove", "returns"]).status.success());
+    fs::write(
+        src.join("gnosis/returns/rule.md"),
+        format!("{}\n[Shipping](../shipping/index.md)", rule(30)),
+    )
+    .unwrap();
+    fs::write(
+        src.join("gnosis/shipping/back.md"),
+        "---\ntype: Reference\n---\n[Service](../service/index.md)",
+    )
+    .unwrap();
+    publish(src);
+    assert!(ok(run(root, &["sync", "--dry-run"])).contains("shipping"));
+    assert!(!root.join("gnosis/shipping").exists());
+    ok(run(root, &["sync"]));
+    assert!(root.join("gnosis/shipping/back.md").exists());
+    assert_eq!(ok(run(root, &["sync"])), "Up to date.\n");
+    ok(run(root, &["remove", "service"]));
+    assert!(!root.join("gnosis/shipping").exists());
+    assert!(!root.join("gnosis/returns").exists());
+}
+
+#[test]
+fn inaccessible_dependency_becomes_text_until_origin_is_available() {
+    let owner = repo();
+    let source = repo();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    let src = source.path();
+    author(owner.path(), "returns");
+    publish(owner.path());
+    author(src, "service");
+    ok(run(
+        src,
+        &["add", owner.path().to_str().unwrap(), "returns"],
+    ));
+    let path = "gnosis/service/help.md";
+    let text = "---\ntype: Reference\n---\nSe [returfristen](../returns/index.md) og [vilkår](../returns/index.md). `[example](../fake/index.md)`";
+    fs::write(src.join(path), text).unwrap();
+    let note = "gnosis/service/note.md";
+    fs::write(
+        src.join(note),
+        "Se [vilkår][regel] og [frister][regel].\n\n[regel]: ../returns/index.md\n",
+    )
+    .unwrap();
+    publish(src);
+    let git_dir = owner.path().join(".git");
+    let hidden = owner.path().join("offline");
+    fs::rename(&git_dir, &hidden).unwrap();
+    ok(run(root, &["add", src.to_str().unwrap(), "service"]));
+    assert_eq!(
+        fs::read_to_string(root.join(path)).unwrap(),
+        "---\ntype: Reference\n---\nSe returfristen og vilkår. `[example](../fake/index.md)`"
+    );
+    assert!(!root.join("gnosis/returns").exists());
+    assert_eq!(
+        fs::read_to_string(root.join(note)).unwrap().trim(),
+        "Se vilkår og frister."
+    );
+    assert!(
+        !fs::read_to_string(root.join("gnosis.toml"))
+            .unwrap()
+            .contains("returns")
+    );
+    fs::rename(&hidden, &git_dir).unwrap();
+    ok(run(root, &["sync"]));
+    assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
+    assert!(root.join("gnosis/returns/index.md").exists());
+    fs::rename(&git_dir, &hidden).unwrap();
+    ok(run(root, &["sync"]));
+    assert!(!root.join("gnosis/returns").exists());
+    assert!(
+        !fs::read_to_string(root.join(path))
+            .unwrap()
+            .contains("../returns")
+    );
+}
+
+#[test]
+fn missing_target_in_readable_pack_fails_without_installing_anything() {
+    let source = repo();
+    let project = tempdir().unwrap();
+    author(source.path(), "service");
+    author(source.path(), "returns");
+    fs::write(
+        source.path().join("gnosis/service/note.md"),
+        "[deadline](../returns/missing.md)",
+    )
+    .unwrap();
+    publish(source.path());
+    let result = run(
+        project.path(),
+        &["add", source.path().to_str().unwrap(), "service"],
+    );
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("missing dependency target"));
+    assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn removing_one_import_preserves_a_shared_dependency() {
+    let source = repo();
+    let project = tempdir().unwrap();
+    let root = project.path();
+    author(source.path(), "returns");
+    for name in ["service", "sales"] {
+        author(source.path(), name);
+        fs::write(
+            source.path().join(format!("gnosis/{name}/note.md")),
+            "[terms](../returns/index.md)",
+        )
+        .unwrap();
+    }
+    publish(source.path());
+    for name in ["service", "sales"] {
+        ok(run(root, &["add", source.path().to_str().unwrap(), name]));
+    }
+    ok(run(root, &["remove", "service"]));
+    assert!(root.join("gnosis/returns/index.md").exists());
+    assert!(root.join("gnosis/sales/note.md").exists());
+}
+
+#[test]
 fn follows_the_real_owner_and_restores_only_imported_files() {
     let owner = repo();
     let middle = repo();

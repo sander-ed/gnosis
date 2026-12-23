@@ -2,6 +2,7 @@
 mod analysis;
 mod author;
 mod cache;
+mod dependencies;
 mod lint;
 mod manifest;
 mod storage;
@@ -190,8 +191,7 @@ fn origin(store: &mut Sources, name: &str, mut source: Source) -> Result<Source>
     }
 }
 
-fn resolve(store: &mut Sources, name: &str, source: Source) -> Result<(Source, String, Files)> {
-    let source = origin(store, name, source)?;
+fn resolve(store: &mut Sources, name: &str, source: &Source) -> Result<(String, Files)> {
     let (repo, _) = store.open(&source.git, Some(&source.branch))?;
     let files = repo.pack(name)?;
     inspect_index(files.get("index.md").context("pack has no root index.md")?)
@@ -202,7 +202,7 @@ fn resolve(store: &mut Sources, name: &str, source: Source) -> Result<(Source, S
     {
         bail!("{name}/{}: {}", error.path, error.message);
     }
-    Ok((source, repo.revision.clone(), files))
+    Ok((repo.revision.clone(), files))
 }
 
 /// Selection runs before any project writes. A cancelled picker returns an empty list.
@@ -236,7 +236,10 @@ pub fn add(
         let mut offers = Vec::new();
         for (name, local) in &indexes {
             validate_name(name)?;
-            let owner = origin(&mut store, name, source.clone())?;
+            let owner = match origin(&mut store, name, source.clone()) {
+                Err(error) if error.is::<gnosis_git::AccessDenied>() => continue,
+                result => result?,
+            };
             let (repo, _) = store.open(&owner.git, Some(&owner.branch))?;
             let info = if owner == source {
                 inspect_index(local)
@@ -259,7 +262,6 @@ pub fn add(
         return Ok(selected);
     }
     let installed = directories(root)?;
-    let mut changes = vec![];
     for name in &selected {
         ensure!(indexes.contains_key(name), "unknown pack {name}");
         check_destination(root, &installed, name)?;
@@ -267,21 +269,20 @@ pub fn add(
             !manifest.packs.contains_key(name),
             "already tracking {name}; run gnosis sync"
         );
-        let (origin, revision, files) = resolve(&mut store, name, source.clone())?;
-        manifest.pin(name, origin, revision);
-        changes.push(Change {
-            name: name.clone(),
-            before: None,
-            after: Some(files),
-        });
     }
+    let roots = selected
+        .into_iter()
+        .map(|name| (name, source.clone()))
+        .collect();
+    let changes = dependencies::plan(root, &mut store, &mut manifest, roots, false)?;
+    let added = changes.iter().map(|change| change.name.clone()).collect();
     apply(
         root,
         before.as_deref(),
         &manifest.render(before.as_deref())?,
         changes,
     )?;
-    Ok(selected)
+    Ok(added)
 }
 
 pub fn sync(root: &Path) -> Result<Vec<String>> {
@@ -295,33 +296,14 @@ pub fn preview_sync(root: &Path) -> Result<Vec<String>> {
 fn synchronize(root: &Path, preview: bool) -> Result<Vec<String>> {
     let (mut manifest, before) = Manifest::read(root)?;
     let mut store = Sources::default();
-    let mut changes = vec![];
-    let mut updated = vec![];
-    let installed = directories(root)?;
-    for (name, pin) in &mut manifest.packs {
-        let source = &manifest.sources[&pin.source];
-        let dir = root.join("gnosis").join(name);
-        let local = if installed.contains(name) {
-            Some(read_pack(&dir)?)
-        } else {
-            ensure!(!dir.try_exists()?, "unexpected destination for {name}");
-            None
-        };
-        let (origin, revision, files) = resolve(&mut store, name, source.clone())?;
-        ensure!(
-            &origin == source,
-            "origin changed for {name}; remove and add it again"
-        );
-        if pin.revision != revision || local.as_ref() != Some(&files) {
-            updated.push(name.clone());
-            pin.revision = revision;
-            changes.push(Change {
-                name: name.clone(),
-                before: local,
-                after: Some(files),
-            });
-        }
-    }
+    let roots = manifest
+        .packs
+        .iter()
+        .filter(|(_, pin)| !pin.indirect)
+        .map(|(name, pin)| (name.clone(), manifest.sources[&pin.source].clone()))
+        .collect();
+    let changes = dependencies::plan(root, &mut store, &mut manifest, roots, true)?;
+    let updated = changes.iter().map(|change| change.name.clone()).collect();
     if !preview && !changes.is_empty() {
         apply(
             root,
@@ -335,21 +317,7 @@ fn synchronize(root: &Path, preview: bool) -> Result<Vec<String>> {
 
 pub fn remove(root: &Path, name: &str) -> Result<()> {
     let (mut manifest, before) = Manifest::read(root)?;
-    let pin = manifest
-        .packs
-        .remove(name)
-        .with_context(|| format!("{name} is not an imported pack"))?;
-    if !manifest.packs.values().any(|p| p.source == pin.source) {
-        manifest.sources.remove(&pin.source);
-    }
-    let mut changes = vec![];
-    if directories(root)?.contains(name) {
-        changes.push(Change {
-            name: name.into(),
-            before: Some(read_pack(&root.join("gnosis").join(name))?),
-            after: None,
-        });
-    }
+    let changes = dependencies::removals(root, &mut manifest, name)?;
     apply(
         root,
         before.as_deref(),

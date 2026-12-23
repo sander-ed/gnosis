@@ -41,6 +41,10 @@ fn compact_passage(p: &Passage) -> Value {
     data
 }
 
+fn operation(analysis: bool) -> &'static str {
+    if analysis { "check" } else { "lint" }
+}
+
 pub fn machine(format: Format, report: &DraftCheck, analysis: bool, outcome: &str, complete: bool) {
     let mut coverage = if analysis {
         json!(report.coverage)
@@ -51,7 +55,7 @@ pub fn machine(format: Format, report: &DraftCheck, analysis: bool, outcome: &st
     };
     coverage["complete"] = json!(complete);
     let mut output = json!({
-        "operation":"lint", "schema_version":1, "outcome":outcome,
+        "operation":operation(analysis), "schema_version":1, "outcome":outcome,
         "coverage":coverage, "diagnostics":report.diagnostics, "error":null
     });
     if format == Format::Llm {
@@ -164,8 +168,12 @@ pub fn markdown(value: &str) -> String {
 }
 
 pub fn md(report: &DraftCheck, analysis: bool, outcome: &str) {
+    let operation = operation(analysis);
     let c = &report.coverage;
-    println!("# Gnosis lint: {outcome}\n\nDocuments: {}", c.documents);
+    println!(
+        "# Gnosis {operation}: {outcome}\n\nDocuments: {}",
+        c.documents
+    );
     if !analysis && !c.packs.is_empty() {
         println!("\nPacks: {}", markdown(&c.packs.join(", ")));
     }

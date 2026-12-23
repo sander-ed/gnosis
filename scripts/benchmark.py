@@ -56,7 +56,7 @@ def benchmark(args, root):
             start = time.perf_counter_ns()
             data = subprocess.check_output([args.binary, *command], cwd=root, env=env)
             samples.append((time.perf_counter_ns() - start) / 1e6)
-            if command[0] != "lint":
+            if command[0] not in ("lint", "check"):
                 continue
             report = json.loads(data)
             coverage = report["coverage"]
@@ -85,11 +85,11 @@ def benchmark(args, root):
     measure("structure", 250, ["lint", "--json"])
     if (root / "cache").exists():
         raise RuntimeError("a non-comparison command created an index")
-    query = ["lint", "--candidate", "draft.md", "--json"]
+    query = ["check", "--candidate", "draft.md", "--json"]
     measure("cold", 2000, query, 1)
     measure("candidate", 100, query)
     measure("edit", 100, query)
-    measure("overlap", 200, ["lint", "--overlap", "--json"])
+    measure("overlap", 200, ["check", "--json"])
     if missed:
         print("Not met:", ", ".join(missed))
         if args.check:
