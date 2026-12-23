@@ -143,7 +143,12 @@ impl Snapshot {
                 "https:ssh"
             },
         );
-        output(clone.args(["--", repository, "."]), 8192).context("fetching Git repository")?;
+        // Git mistakes the drive colon in a canonical \\?\C:\... path for an SSH separator.
+        let source = repository
+            .strip_prefix(r"\\?\")
+            .filter(|path| cfg!(windows) && Path::new(path).is_absolute())
+            .unwrap_or(repository);
+        output(clone.args(["--", source, "."]), 8192).context("fetching Git repository")?;
 
         let local = |args: &[&str], limit| {
             output(
